@@ -1,0 +1,250 @@
+//! 配置与路径：数据目录可移植（优先 exe 同级 data/，可用 WHALE_DATA_DIR 覆盖）
+//! 打包成 exe/dmg 后不依赖任何开发机硬编码路径。
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerCfg {
+    pub host: String,
+    /// 对外统一 API 端口；默认 18900，被占用时自动向后探测
+    pub port: u16,
+    /// 浏览器管理页端口；默认 18901，与 API 端口分离，绝不共用
+    #[serde(default = "default_admin_port")]
+    pub admin_port: u16,
+    /// 是否允许局域网访问（false=仅 127.0.0.1，安全默认）
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default = "default_true")]
+    pub admin_no_auth: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamCfg {
+    pub cn_base: String,
+    pub global_base: String,
+    pub request_timeout_ms: u64,
+    pub failover_gap_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountsCfg {
+    pub regions: Vec<String>,
+    /// 账号池开关：开启后自动换号；关闭则只用手动选定账号、不自动路由
+    #[serde(default = "default_true")]
+    pub pool_enabled: bool,
+    /// 积分安全线：低于此值的账号不参与路由
+    #[serde(default)]
+    pub safety_line: f64,
+    /// 每天自动签到（后台为入池账号领取每日积分）
+    #[serde(default)]
+    pub auto_checkin: bool,
+    /// 自动兑换成长奖励（可领档位自动兑换）
+    #[serde(default)]
+    pub auto_redeem: bool,
+    /// 自动点亮「今日活跃」（每天发一条简短对话）
+    #[serde(default)]
+    pub auto_lightup: bool,
+    /// 测试请求体积档位：small / default / large
+    #[serde(default = "default_test_size")]
+    pub test_size: String,
+    /// 入池账号 id 列表（持久化）。空集表示全部账号入池。
+    #[serde(default)]
+    pub pool_members: Vec<String>,
+}
+
+fn default_test_size() -> String { "default".into() }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelsCfg {
+    pub default_model: String,
+    pub allow_paid: bool,
+}
+
+/// 主动限流配置（对外 API 层），功能等价参考项目的内部节流 + 令牌桶思路
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LimitsCfg {
+    /// 每分钟请求数上限，0=不限
+    #[serde(default)]
+    pub rpm: u64,
+    /// 每分钟输入+输出 token 估算上限，0=不限
+    #[serde(default)]
+    pub tpm: u64,
+    /// 并发请求上限，0=不限
+    #[serde(default)]
+    pub concurrency: usize,
+    /// 触发限流后排队等待的最长毫秒数，超时返回 429
+    #[serde(default = "default_queue_wait")]
+    pub queue_wait_ms: u64,
+}
+
+/// 可选能力开关（对应参考项目里默认关闭的生图/生视频/搜索/CLI）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FeaturesCfg {
+    #[serde(default)]
+    pub image_gen: bool,
+    #[serde(default)]
+    pub video_gen: bool,
+    #[serde(default)]
+    pub web_search: bool,
+    #[serde(default)]
+    pub cli_bridge: bool,
+    /// chat 请求带官方客户端身份头（usageIdentity）
+    #[serde(default)]
+    pub usage_identity: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub version: u32,
+    pub server: ServerCfg,
+    pub upstream: UpstreamCfg,
+    pub accounts: AccountsCfg,
+    pub models: ModelsCfg,
+    #[serde(default)]
+    pub limits: LimitsCfg,
+    #[serde(default)]
+    pub features: FeaturesCfg,
+}
+
+fn default_true() -> bool { true }
+fn default_queue_wait() -> u64 { 10_000 }
+fn default_admin_port() -> u16 { 18901 }
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            server: ServerCfg { host: "127.0.0.1".into(), port: 18900, admin_port: 18901, allow_lan: false, admin_no_auth: true },
+            upstream: UpstreamCfg {
+                cn_base: "https://copilot.tencent.com".into(),
+                global_base: "https://www.workbuddy.ai".into(),
+                request_timeout_ms: 300_000,
+                failover_gap_ms: 500,
+            },
+            accounts: AccountsCfg {
+                regions: vec!["cn".into()], pool_enabled: true, safety_line: 0.0,
+                auto_checkin: false, auto_redeem: false, auto_lightup: false,
+                test_size: "default".into(), pool_members: vec![],
+            },
+            models: ModelsCfg { default_model: "hy4flash-free".into(), allow_paid: false },
+            limits: LimitsCfg { rpm: 0, tpm: 0, concurrency: 0, queue_wait_ms: 10_000 },
+            features: FeaturesCfg {
+                image_gen: false, video_gen: false, web_search: false,
+                cli_bridge: false, usage_identity: false,
+            },
+        }
+    }
+}
+
+/// DSH 凭据库所在的用户主目录。Linux 服务部署可用 WHALE_DSH_HOME 指向用户 home。
+pub fn user_home() -> PathBuf {
+    if let Ok(d) = std::env::var("WHALE_DSH_HOME") {
+        let p = PathBuf::from(d);
+        if p.is_dir() { return p; }
+    }
+    let base = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(base)
+}
+
+/// 可移植数据目录。优先级：
+///   1) 环境变量 WHALE_DATA_DIR（部署/测试可覆盖）
+///   2) 当前工作目录下 data/（启动脚本 cd 到项目根时）
+///   3) exe 同级 data/（打包后放到安装目录）
+///   4) USERPROFILE/.whale（最后的兜底）
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn home() -> PathBuf {
+    if let Some(p) = DATA_DIR.get() { return p.clone(); }
+    let mut chosen: Option<PathBuf> = None;
+
+    if let Ok(d) = std::env::var("WHALE_DATA_DIR") {
+        let p = PathBuf::from(d);
+        if p.is_dir() || fs::create_dir_all(&p).is_ok() { chosen = Some(p); }
+    }
+    if chosen.is_none() {
+        let cwd = PathBuf::from("data");
+        if cwd.is_dir() || fs::create_dir_all(&cwd).is_ok() { chosen = Some(cwd); }
+    }
+    if chosen.is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let p = dir.join("data");
+                if p.is_dir() || fs::create_dir_all(&p).is_ok() { chosen = Some(p); }
+            }
+        }
+    }
+    let p = chosen.unwrap_or_else(|| {
+        let base = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| ".".into());
+        PathBuf::from(base).join(".whale")
+    });
+    let _ = fs::create_dir_all(&p);
+    DATA_DIR.set(p.clone()).ok();
+    p
+}
+
+pub fn settings_path() -> PathBuf { home().join("settings.json") }
+pub fn keys_path() -> PathBuf { home().join("api-keys.json") }
+pub fn usage_path() -> PathBuf { home().join("usage.jsonl") }
+pub fn catalog_path() -> PathBuf { home().join("catalog.json") }
+pub fn models_state_path() -> PathBuf { home().join("models-state.json") }
+pub fn log_path() -> PathBuf { home().join("whale.log") }
+pub fn activity_path() -> PathBuf { home().join("activity.jsonl") }
+pub fn auto_ops_path() -> PathBuf { home().join("auto-ops.json") }
+pub fn account_states_path() -> PathBuf { home().join("account-states.json") }
+/// 账号凭据目录（项目自持，完全独立，不再读取 ~/.dsh）。
+/// 每个区域一个子目录：data/credentials/{region}/*.json
+pub fn credentials_dir(region: &str) -> PathBuf {
+    let safe: String = region.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let p = home().join("credentials").join(if safe.is_empty() { "default" } else { &safe });
+    let _ = fs::create_dir_all(&p);
+    p
+}
+/// 凭据回收站：删除账号时把凭据文件移动到这里，可随时恢复。
+pub fn credentials_trash_dir(region: &str) -> PathBuf {
+    let safe: String = region.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let p = home().join("credentials").join("_trash").join(if safe.is_empty() { "default" } else { &safe });
+    let _ = fs::create_dir_all(&p);
+    p
+}
+/// 单实例 pid 文件：放在 exe 同级目录，与 data-dir 无关，供新 exe 关停旧实例。
+pub fn pid_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(".whale.pid")))
+        .unwrap_or_else(|| PathBuf::from(".whale.pid"))
+}
+
+/// 读取设置。缺字段用默认值补齐（前向兼容旧 settings.json）。
+pub fn load_settings() -> Settings {
+    let p = settings_path();
+    if let Ok(text) = fs::read_to_string(&p) {
+        // 先尝试严格解析；旧文件缺新字段时 serde(default) 会补
+        if let Ok(s) = serde_json::from_str::<Settings>(&text) { return s; }
+        // 兼容 v1 老结构：补默认后再合并已知字段
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
+            let mut s = Settings::default();
+            if let Some(srv) = v.get_mut("server") {
+                if let Some(o) = srv.as_object_mut() {
+                    if let Some(h) = o.get("host").and_then(|x| x.as_str()) { s.server.host = h.into(); }
+                    if let Some(p) = o.get("port").and_then(|x| x.as_u64()) { s.server.port = p as u16; }
+                }
+            }
+            let _ = fs::write(&p, serde_json::to_string_pretty(&s).unwrap());
+            return s;
+        }
+    }
+    let s = Settings::default();
+    let _ = fs::create_dir_all(home());
+    let _ = fs::write(&p, serde_json::to_string_pretty(&s).unwrap());
+    s
+}
+
+pub fn save_settings(s: &Settings) -> Result<(), String> {
+    fs::write(settings_path(), serde_json::to_string_pretty(s).unwrap()).map_err(|e| e.to_string())
+}

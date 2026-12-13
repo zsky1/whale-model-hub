@@ -1,0 +1,15 @@
+# 运行时数据（含账号凭据、API key、使用记录，禁止提交）
+/data/
+
+# 编译产物
+/target/
+*.exe
+
+# 运行时文件
+.whale.pid
+*.log
+
+# 编辑器 / 系统文件
+.DS_Store
+.idea/
+.vscode/
