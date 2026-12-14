@@ -37,12 +37,14 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 ; 安装前检测运行中的实例，提示先退出（数据目录与 exe 同级，避免占用）
-; 自动更新走 /S 静默安装，此时 updater 已确保旧进程退出，不能再弹窗。
+; 自动更新走 /S 静默安装，此时 updater 已确保旧进程退出，绝不能弹窗（弹窗会卡住整条更新流程）。
+; 用标签而非相对跳转：NSIS 的 +n 从下一条指令算起，极易写错。
 Function .onInit
-  IfSilent +3
+  IfSilent init_done
   FindWindow $0 "" "Whale Model Hub"
-  StrCmp $0 0 +2
-    MessageBox MB_OK|MB_ICONEXCLAMATION "检测到 ${APP_NAME} 正在运行，请先退出程序再安装。"
+  StrCmp $0 0 init_done
+  MessageBox MB_OK|MB_ICONEXCLAMATION "检测到 ${APP_NAME} 正在运行，请先退出程序再安装。"
+  init_done:
 FunctionEnd
 
 Section "Install" SecInstall
