@@ -9,6 +9,36 @@
 
 ---
 
+## 下载安装
+
+### 下载最新版（推荐）
+
+| 平台 | 一键下载 | 说明 |
+|---|---|---|
+| **Windows** | [下载安装器 .exe](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-setup-1.0.0.exe) | 双击安装到 `%LOCALAPPDATA%\WhaleModelHub`，免管理员权限，带桌面/开始菜单快捷方式 |
+| **macOS** | [下载 .dmg](https://github.com/zsky1/whale-model-hub/releases/latest/download/WhaleModelHub-1.0.0-macos-universal.dmg) | Apple Silicon + Intel 通用版，拖拽安装 |
+| **macOS** | [下载 .app.zip](https://github.com/zsky1/whale-model-hub/releases/latest/download/WhaleModelHub-1.0.0-macos-universal.app.zip) | 解压出应用包，拖进「应用程序」即可 |
+
+> 上表链接固定指向 **v1.0.0** 的文件名。有新版本时文件名中的版本号会变化，请以 [最新版本页面](https://github.com/zsky1/whale-model-hub/releases/latest) 里的实际附件名为准。
+
+### 所有版本 / 历史版本
+
+- **最新版本页面**：https://github.com/zsky1/whale-model-hub/releases/latest
+- **全部版本列表**：https://github.com/zsky1/whale-model-hub/releases
+- **v1.0.0 版本页**：https://github.com/zsky1/whale-model-hub/releases/tag/v1.0.0
+
+每个版本页都包含：安装包附件 + 该版本的完整更新说明（来自 `CHANGELOG.md`）。
+
+### 免安装便携版
+
+如果不想装到系统里，也可直接下载单个可执行文件，和 `data/` 放同一目录即可运行：
+
+- 从对应版本的 [Release 页面](https://github.com/zsky1/whale-model-hub/releases/latest) 下载（若该版本附带了裸 exe），或按下方[构建](#构建)章节自行编译（产物为单个 exe，约 2.7 MB）。
+
+启动后浏览器打开管理页 `http://127.0.0.1:18901/`，对外开放 API 地址为 `http://127.0.0.1:18900/v1`。详细配置见[快速上手](#快速上手)。
+
+---
+
 ## 它是干什么的
 
 很多 AI 客户端（Claude Code、Cursor、Cline、各种 Agent 工具）都支持自定义 API，但每家账号的获取方式、鉴权头、协议细节都不一样，直接接往往对不上。
