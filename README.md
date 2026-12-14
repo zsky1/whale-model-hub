@@ -15,11 +15,11 @@
 
 | 平台 | 一键下载 | 说明 |
 |---|---|---|
-| **Windows** | [下载安装器 .exe](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-setup-1.2.1.exe) | 双击安装到 `%LOCALAPPDATA%\WhaleModelHub`，免管理员权限，带桌面/开始菜单快捷方式 |
-| **Linux** | [下载 .tar.gz](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-1.2.1-linux-x86_64.tar.gz) | 解压即用，后台服务运行（无托盘） |
+| **Windows** | [下载安装器 .exe](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-setup-1.3.0.exe) | 双击安装到 `%LOCALAPPDATA%\WhaleModelHub`，免管理员权限，带桌面/开始菜单快捷方式 |
+| **Linux** | [下载 .tar.gz](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-1.3.0-linux-x86_64.tar.gz) | 解压即用，后台服务运行（无托盘） |
 | **macOS** | 暂未提供安装包 | 代码已支持 macOS（含托盘、AES 凭据加密）；本机有 Mac 时按[构建](#构建)自行打包，产物可直接上传到 Release |
 
-> 上表链接固定指向 **v1.2.1** 的文件名。有新版本时文件名中的版本号会变化，请以 [最新版本页面](https://github.com/zsky1/whale-model-hub/releases/latest) 里的实际附件名为准。
+> 上表链接固定指向 **v1.3.0** 的文件名。有新版本时文件名中的版本号会变化，请以 [最新版本页面](https://github.com/zsky1/whale-model-hub/releases/latest) 里的实际附件名为准。
 > macOS 安装包会等有 Mac 机器时手动打包补传，不影响 Windows / Linux 使用。
 
 **装好之后不用再来这里下载**：管理页右上角有「检查更新」，发现新版本可直接在应用内下载安装并自动重启（见[自动更新](#自动更新)）。
@@ -28,6 +28,7 @@
 
 - **最新版本页面**：https://github.com/zsky1/whale-model-hub/releases/latest
 - **全部版本列表**：https://github.com/zsky1/whale-model-hub/releases
+- **v1.3.0 版本页**（分域菜单 + Provider 前缀 + 豆包额度/签到）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.3.0
 - **v1.2.1 版本页**（更新源可配置 + 实机验证）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.2.1
 - **v1.2.0 版本页**（应用内自动更新）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.2.0
 - **v1.1.0 版本页**（豆包通道 + 三平台）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.1.0
@@ -296,8 +297,8 @@ cargo build --release
   解压后 `./start.sh` 前台运行，或用 systemd / `nohup` 常驻：
 
 ```bash
-tar -xzf whale-model-hub-1.2.1-linux-x86_64.tar.gz
-cd whale-model-hub-1.2.1-linux-x86_64
+tar -xzf whale-model-hub-1.3.0-linux-x86_64.tar.gz
+cd whale-model-hub-1.3.0-linux-x86_64
 ./start.sh            # 前台；默认管理页 http://127.0.0.1:18901/
 ```
 
