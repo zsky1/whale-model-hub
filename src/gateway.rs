@@ -321,7 +321,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
     let model = v.get("model").and_then(|m| m.as_str()).unwrap_or("").to_string();
     let body_json = v.to_string();
 
-    // 流式：先写 SSE 头，用闭包逐块转换（Anthropic/Responses 需要全量转换，故缓冲）
+    // 流式：先写 SSE 头，用闭包逐块转换（Responses 增量流式；Anthropic 全量转换故缓冲）
     let mut pool = state.pool.lock().unwrap();
     if want_stream {
         // Anthropic/Responses 的转换需要看完整帧边界，用缓冲；Chat 直接真流式转发
@@ -353,7 +353,44 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
             state.limiter.release(est, tokens);
             return;
         }
-        // Anthropic / Responses：缓冲后整体转换
+        // Responses：增量流式转换（边收边发，首字即达；completed 末尾补全 output）
+        if proto == Protocol::Responses {
+            use std::sync::Mutex;
+            let converter = std::sync::Arc::new(Mutex::new(protocols::ResponsesStreamer::new(&model)));
+            upstream::write_sse_headers(&mut stream);
+            let sink_conv = converter.clone();
+            let mut sink = |chunk: &[u8]| {
+                let out = sink_conv.lock().unwrap().push(chunk);
+                if !out.is_empty() { let _ = stream.write_all(&out); let _ = stream.flush(); }
+            };
+            let result = upstream::chat_with_failover(&mut pool, &body_json, &settings, Some(&mut sink));
+            drop(sink);
+            // 流结束：补发残留帧与 completed
+            let tail = converter.lock().unwrap().finish();
+            if !tail.is_empty() { let _ = stream.write_all(&tail); let _ = stream.flush(); }
+            drop(pool);
+            let (tokens, ev) = match &result {
+                Ok(r) => (estimate_tokens(&r.body), UsageEvent {
+                    at: store::now_ms(), path: path.clone(), model: model.clone(), key_id: key.id.clone(),
+                    key_name: key.name.clone(), account: r.account.clone(), events: r.events.clone(),
+                    tokens_in: est, tokens_out: (r.body.len()/4) as u64, success: true,
+                    first_byte_ms: r.first_byte_ms, status: 200,
+                }),
+                Err(e) => (0, UsageEvent {
+                    at: store::now_ms(), path: path.clone(), model: model.clone(), key_id: key.id.clone(),
+                    key_name: key.name.clone(), account: String::new(), events: vec![e.clone()],
+                    tokens_in: est, tokens_out: 0, success: false, first_byte_ms: 0, status: 500,
+                }),
+            };
+            if result.is_err() {
+                let e = result.err().unwrap();
+                let _ = stream.write_all(format!("data: {}\n\ndata: [DONE]\n\n", json_err(&e)).as_bytes());
+            }
+            store::append_usage(&ev); store::bump_key_usage(&key.id, tokens);
+            state.limiter.release(est, tokens);
+            return;
+        }
+        // Anthropic：仍需缓冲后整体转换
         let result = upstream::chat_with_failover(&mut pool, &body_json, &settings, None);
         drop(pool);
         match result {

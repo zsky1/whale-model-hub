@@ -487,6 +487,142 @@ pub fn openai_to_responses_sse(sse: &str, model: &str) -> String {
     out
 }
 
+/// 增量 Responses SSE 转换器：边收 OpenAI SSE 字节边产出 Responses 事件。
+/// 解决缓冲模式下"首字=总耗时"的慢响应问题，同时保证末尾 completed 带完整 output。
+pub struct ResponsesStreamer {
+    buf: String,          // 尚未解析的 SSE 字节（帧可能跨 chunk）
+    seq: u32,
+    full_text: String,
+    tool_calls: Vec<Value>,
+    usage_raw: Option<Value>,
+    model: String,
+    completed: bool,
+}
+
+impl ResponsesStreamer {
+    pub fn new(model: &str) -> Self {
+        ResponsesStreamer {
+            buf: String::new(), seq: 0, full_text: String::new(),
+            tool_calls: Vec::new(), usage_raw: None,
+            model: model.to_string(), completed: false,
+        }
+    }
+
+    fn completed_event(&self) -> String {
+        let mut output: Vec<Value> = vec![json!({
+            "id":"msg_whale","type":"message","status":"completed","role":"assistant",
+            "content":[{"type":"output_text","text":self.full_text,"annotations":[]}]
+        })];
+        for (i, tc) in self.tool_calls.iter().enumerate() {
+            output.push(json!({
+                "id": format!("fc_whale_{}", i), "type":"function_call", "status":"completed",
+                "call_id": tc.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+                "name": tc["function"]["name"], "arguments": tc["function"]["arguments"],
+            }));
+        }
+        let usage = match &self.usage_raw {
+            Some(u) => json!({
+                "input_tokens": u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(|x| x.as_u64()).unwrap_or(0),
+                "output_tokens": u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(|x| x.as_u64()).unwrap_or(0),
+                "total_tokens": u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+            }),
+            None => json!({"input_tokens":0,"output_tokens":0,"total_tokens":0}),
+        };
+        let resp = json!({
+            "id":"resp_whale","object":"response","created_at":0,"status":"completed","model":self.model,
+            "output":output,"usage":usage,"parallel_tool_calls":true,"tool_choice":"auto","tools":[],
+            "temperature":1,"top_p":1,"max_output_tokens":0,"incomplete_details":null,
+            "instructions":null,"metadata":{},
+        });
+        format!("event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_number\":{},\"response\":{}}}\n\n", self.seq, resp)
+    }
+
+    /// 处理一个 OpenAI SSE 的 data 帧，返回可立即写给客户端的 Responses 事件串。
+    fn handle_frame(&mut self, data: &str) -> String {
+        let mut out = String::new();
+        if data == "[DONE]" {
+            if !self.completed {
+                out.push_str(&self.completed_event());
+                self.seq += 1;
+                self.completed = true;
+            }
+            return out;
+        }
+        let Some(d) = parse_frame(data) else { return out };
+        if let Some(u) = d.usage { self.usage_raw = Some(u); }
+        // 即使是空文本帧（如首帧 role/空 content）也要发一个 delta：
+        // 否则客户端在整个上游首 token 生成期间收不到任何 data: 行，
+        // 表现为主界面"卡住"数秒（实测 client_first 3-5s 而 up_first 仅 0.9s）。
+        {
+            out.push_str(&format!("event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"sequence_number\":{},\"item_id\":\"msg_whale\",\"output_index\":0,\"content_index\":0,\"delta\":{}}}\n\n",
+                self.seq, serde_json::to_string(&d.text).unwrap()));
+            self.seq += 1;
+            self.full_text.push_str(&d.text);
+        }
+        for tc in d.tool_calls {
+            let name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("").to_string();
+            out.push_str(&format!("event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"sequence_number\":{},\"output_index\":1,\"item\":{{\"type\":\"function_call\",\"id\":\"fc_whale\",\"call_id\":\"fc_whale\",\"name\":\"{}\"}}}}\n\n", self.seq, name));
+            self.seq += 1;
+            // 累积工具调用（供 completed 使用）
+            let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            while self.tool_calls.len() <= idx {
+                self.tool_calls.push(json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
+            }
+            let slot = &mut self.tool_calls[idx];
+            if let Some(id) = tc.get("id").and_then(|x| x.as_str()) { if !id.is_empty() { slot["id"] = json!(id); } }
+            if let Some(f) = tc.get("function") {
+                if let Some(n) = f.get("name").and_then(|x| x.as_str()) { if !n.is_empty() { slot["function"]["name"] = json!(n); } }
+                if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
+                    if !a.is_empty() {
+                        let cur = slot["function"]["arguments"].as_str().unwrap_or("").to_string();
+                        slot["function"]["arguments"] = json!(format!("{}{}", cur, a));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 喂入上游的一块字节，返回可立即写给客户端的 Responses SSE 字节。
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.buf.push_str(&String::from_utf8_lossy(chunk));
+        let mut out = String::new();
+        // SSE 帧以空行(\n\n)分隔；逐个取出完整帧处理，保留残帧在 buf
+        loop {
+            let Some(pos) = self.buf.find("\n\n") else { break };
+            let frame: String = self.buf.drain(..pos + 2).collect();
+            for line in frame.lines() {
+                if let Some(rest) = line.strip_prefix("data:") {
+                    let data = rest.trim();
+                    if data.is_empty() { continue; }
+                    out.push_str(&self.handle_frame(data));
+                }
+            }
+        }
+        if out.is_empty() { Vec::new() } else { out.into_bytes() }
+    }
+
+    /// 上游流结束时调用，补发尚未发出的 completed。
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.completed { return Vec::new(); }
+        // 把 buf 里可能残留的最后一帧处理掉
+        let rest = std::mem::take(&mut self.buf);
+        let mut out = String::new();
+        for line in rest.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                let d = data.trim();
+                if !d.is_empty() { out.push_str(&self.handle_frame(d)); }
+            }
+        }
+        if !self.completed {
+            out.push_str(&self.completed_event());
+            self.seq += 1;
+            self.completed = true;
+        }
+        out.into_bytes()
+    }
+}
+
 /// OpenAI SSE 全量 -> 非流式 Chat JSON（供 stream:false 的请求）。
 pub fn sse_to_chat_json(sse: &str, model: &str) -> Value {
     let mut content = String::new();
