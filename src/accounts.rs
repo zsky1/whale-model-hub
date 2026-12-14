@@ -366,6 +366,15 @@ impl AccountPool {
         // 状态以磁盘为准：所有变更都已同步持久化
         self.states = fresh.states;
         self.pool_members.retain(|id| fresh_ids.contains(id));
+        // 新发现账号（扫码登录 / 导入凭据）默认自动入池。
+        // 否则当 pool_members 非空（用户曾勾选过账号）时，新账号 in_pool=false，
+        // 既不参与自动换号，页面也看不到它入池 —— 表现为"扫码后没进池 / 导入没成功"。
+        if !self.pool_members.is_empty() {
+            for id in &new_ids {
+                if !self.pool_members.contains(id) { self.pool_members.push(id.clone()); }
+            }
+        }
+        // pool_members 为空表示"全部入池"，无需改动；非空时新账号已加入。
         crate::logging::info("accounts", &format!("rescan: {} accounts, {} new", fresh_ids.len(), new_ids.len()));
         new_ids
     }

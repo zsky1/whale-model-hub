@@ -815,25 +815,171 @@ mod admin {
             return write_json(stream, 200, &serde_json::json!({"version":1,"exportedAt":chrono::Utc::now().to_rfc3339(),"count":docs.len(),"accounts":docs}));
         }
         if path == "/admin/accounts/import" && req.method == "POST" {
-            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or(serde_json::json!({}));
-            let accounts = body.get("accounts").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-            let mut imported = 0; let mut skipped = 0; let mut errors = Vec::new();
-            for item in &accounts {
-                let region = item.get("region").and_then(|x| x.as_str()).unwrap_or("cn");
-                let name = item.get("file").and_then(|x| x.as_str()).unwrap_or("");
-                let doc = match item.get("doc") { Some(d) => d, None => { skipped += 1; continue; } };
-                if name.is_empty() || !doc.get("auth").and_then(|a| a.get("accessToken")).and_then(|t| t.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
-                    skipped += 1; continue;
+            // 去掉可能的 UTF-8 BOM（Windows 记事本/PowerShell 保存的 JSON 常带 BOM，
+            // serde_json 会因首字节 0xEF 报 "expected value at line 1 column 1" 而静默跳过）
+            let raw = req.body.trim_start_matches('\u{feff}').trim();
+            let body: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::json!({}));
+
+            // 兼容三种输入形态：
+            //  1) 本项目「导出账号」包裹：{"accounts":[{"region","file","doc"}]}
+            //  2) 裸凭据对象：{"auth":{...},"accountId":...}（单个账号文件）
+            //  3) 裸凭据数组：[{...},{...}]
+            let mut entries: Vec<(String, String, serde_json::Value)> = Vec::new(); // (region, file, doc)
+            let has_wrapper = body.get("accounts").and_then(|x| x.as_array()).is_some();
+            if has_wrapper {
+                for item in body.get("accounts").and_then(|x| x.as_array()).unwrap() {
+                    let region = item.get("region").and_then(|x| x.as_str()).unwrap_or("cn").to_string();
+                    let doc = match item.get("doc") { Some(d) => d.clone(), None => continue };
+                    let name = item.get("file").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    entries.push((region, name, doc));
                 }
-                let dir = crate::config::credentials_dir(region);
-                let dest = dir.join(name);
-                match fs::write(&dest, serde_json::to_string_pretty(doc).unwrap_or_default()) {
-                    Ok(_) => imported += 1,
+            } else if let Some(arr) = body.as_array() {
+                // 裸数组：可能是标准凭据，也可能是 workbuddy-accounts 扁平格式
+                // （字段如 access_token/uid/nickname + auth_raw，auth_raw 是字符串化的标准凭据）
+                for item in arr {
+                    let mut doc = item.clone();
+                    // workbuddy-accounts 格式：优先用 auth_raw 还原标准凭据
+                    if let Some(ar) = item.get("auth_raw") {
+                        let parsed: Option<serde_json::Value> = match ar {
+                            serde_json::Value::String(s) => serde_json::from_str(s).ok(),
+                            other => Some(other.clone()),
+                        };
+                        if let Some(mut standard) = parsed {
+                            // auth_raw 里通常没有 accountId。用 uin 的 sha256[:24] 生成，
+                            // 与扫码登录(oauth_poll)及现有凭据保持同一 id 规则，避免同一账号重复导入。
+                            let uid = item.get("uid").and_then(|x| x.as_str()).unwrap_or("");
+                            let uin = item.get("uin").and_then(|x| x.as_str()).unwrap_or("")
+                                .to_string();
+                            let uin_from_doc = standard.get("account").and_then(|a| a.get("uin"))
+                                .and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let seed = if !uin.is_empty() { uin }
+                                       else if !uin_from_doc.is_empty() { uin_from_doc }
+                                       else { uid.to_string() };
+                            if standard.get("accountId").and_then(|x| x.as_str()).unwrap_or("").is_empty() && !seed.is_empty() {
+                                use sha2::Digest;
+                                let hash = hex::encode(sha2::Sha256::digest(seed.as_bytes()));
+                                standard["accountId"] = serde_json::json!(&hash[..24]);
+                            }
+                            doc = standard;
+                        }
+                    } else if item.get("auth").is_none() && item.get("access_token").is_some() {
+                        // 纯扁平格式（无 auth_raw）：从下划线字段重建标准凭据
+                        let g = |k: &str| item.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let uid = g("uid");
+                        doc = serde_json::json!({
+                            "accountId": uid,
+                            "auth": {
+                                "accessToken": g("access_token"),
+                                "refreshToken": g("refresh_token"),
+                                "expiresAt": item.get("expiresAt").and_then(|x| x.as_i64()).unwrap_or(0),
+                                "domain": g("domain"),
+                            },
+                            "account": { "uid": uid, "nickname": g("nickname") }
+                        });
+                    }
+                    entries.push(("cn".to_string(), String::new(), doc));
+                }
+            } else if body.get("auth").is_some() {
+                let region = body.get("region").and_then(|x| x.as_str()).unwrap_or("cn").to_string();
+                entries.push((region, String::new(), body.clone()));
+            }
+
+            let mut imported = 0; let mut skipped = 0; let mut errors = Vec::new();
+            let mut names: Vec<String> = Vec::new();
+            let regions_set = {
+                let s = state.settings.lock().unwrap();
+                s.accounts.regions.clone()
+            };
+
+            // 建立现有凭据的身份索引：uid(前8位) / uin / accountId -> 现有文件名。
+            // 导入时按身份匹配，命中就覆盖原文件，避免同一账号反复导入产生重复条目。
+            // value = (region, 文件名, 现有accountId)
+            let mut identity_to_file: std::collections::HashMap<String, (String, String, String)> = std::collections::HashMap::new();
+            for reg in &regions_set {
+                let d = crate::config::credentials_dir(reg);
+                if let Ok(rd) = fs::read_dir(&d) {
+                    for e in rd.flatten() {
+                        let fname = e.file_name().to_string_lossy().to_string();
+                        if !fname.ends_with(".json") { continue; }
+                        if let Ok(txt) = fs::read_to_string(e.path()) {
+                            let txt = txt.trim_start_matches('\u{feff}');
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) {
+                                let acc = v.get("account");
+                                let uid = acc.and_then(|a| a.get("uid")).and_then(|x| x.as_str()).unwrap_or("");
+                                let uin = acc.and_then(|a| a.get("uin")).and_then(|x| x.as_str()).unwrap_or("");
+                                let aid = v.get("accountId").and_then(|x| x.as_str()).unwrap_or("");
+                                let existing_id = if !aid.is_empty() { aid.to_string() }
+                                                  else { fname.trim_end_matches(".json").to_string() };
+                                let mut keys = Vec::new();
+                                if !uid.is_empty() { keys.push(uid.chars().take(8).collect::<String>()); keys.push(uid.to_string()); }
+                                if !uin.is_empty() { keys.push(uin.to_string()); }
+                                if !aid.is_empty() { keys.push(aid.to_string()); }
+                                keys.push(fname.trim_end_matches(".json").to_string());
+                                for k in keys {
+                                    identity_to_file.entry(k).or_insert((reg.clone(), fname.clone(), existing_id.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (region_in, name_in, doc) in &entries {
+                let region = if region_in.is_empty() { "cn" } else { region_in.as_str() };
+                let account_id = doc.get("accountId").and_then(|x| x.as_str()).unwrap_or("");
+                let doc_uid = doc.get("account").and_then(|a| a.get("uid")).and_then(|x| x.as_str()).unwrap_or("");
+                let doc_uin = doc.get("account").and_then(|a| a.get("uin")).and_then(|x| x.as_str()).unwrap_or("");
+
+                // 身份去重：按 uid前8位 / uin / accountId 找现有文件，命中则覆盖它
+                let mut matched: Option<(String, String, String)> = None;
+                for k in [doc_uid.chars().take(8).collect::<String>(), doc_uid.to_string(), doc_uin.to_string(), account_id.to_string()] {
+                    if k.is_empty() { continue; }
+                    if let Some(f) = identity_to_file.get(&k) { matched = Some(f.clone()); break; }
+                }
+
+                // 目标文件名 + 保留现有 accountId（避免限流/积分等状态因 id 变化而丢失）
+                let mut doc = doc.clone();
+                let mut name = name_in.clone();
+                if let Some((ref reg, ref existing_file, ref existing_id)) = matched {
+                    if name.is_empty() { name = existing_file.clone(); }
+                    // 保留原账号 id，状态文件 account-states.json 仍能对上
+                    doc["accountId"] = serde_json::json!(existing_id);
+                } else if name.is_empty() {
+                    name = if !account_id.is_empty() { format!("{}.json", account_id) }
+                           else {
+                               let seed = if !doc_uid.is_empty() { doc_uid } else { doc_uin };
+                               if seed.is_empty() { String::new() } else { format!("{}.json", seed) }
+                           };
+                }
+                let has_token = doc.get("auth").and_then(|a| a.get("accessToken")).and_then(|t| t.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+                if name.is_empty() || !has_token { skipped += 1; continue; }
+                let region = if !account_id.is_empty() { region.to_string() }
+                             else if regions_set.contains(&region.to_string()) { region.to_string() }
+                             else if regions_set.len() == 1 { regions_set[0].clone() }
+                             else { region.to_string() };
+                // 命中现有账号时，用其所在 region
+                let region = if let Some((ref reg, _, _)) = matched { reg.clone() } else { region };
+                let dir = crate::config::credentials_dir(&region);
+                let _ = fs::create_dir_all(&dir);
+                let dest = dir.join(&name);
+                match fs::write(&dest, serde_json::to_string_pretty(&doc).unwrap_or_default()) {
+                    Ok(_) => { imported += 1; names.push(name.trim_end_matches(".json").chars().take(10).collect()); }
                     Err(e) => errors.push(format!("{}: {}", name, e)),
                 }
             }
+            // 导入后立即重扫账号池，让新凭据立刻进入列表并自动入池（避免竞态/需手动刷新）
+            if imported > 0 {
+                let regions = state.settings.lock().unwrap().accounts.regions.clone();
+                {
+                    let mut pool = state.pool.lock().unwrap();
+                    pool.rescan(&regions);
+                    // 同步新入池成员到 settings 以便持久化
+                    state.settings.lock().unwrap().accounts.pool_members = pool.pool_members.clone();
+                }
+            }
+            let _ = crate::config::save_settings(&state.settings.lock().unwrap());
             store::log_activity("系统", "导入账号", errors.is_empty(), &format!("导入 {} / 跳过 {}", imported, skipped));
-            return write_json(stream, 200, &serde_json::json!({"ok":errors.is_empty(),"imported":imported,"skipped":skipped,"errors":errors}));
+            return write_json(stream, 200, &serde_json::json!({"ok":errors.is_empty(),"imported":imported,"skipped":skipped,"names":names,"errors":errors}));
         }
         if path == "/admin/accounts/login-guide" && req.method == "GET" {
             return write_json(stream, 200, &serde_json::json!({

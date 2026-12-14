@@ -547,11 +547,22 @@ async function exportAccounts(){
 }
 async function importAccounts(inp){
   const f=inp.files&&inp.files[0];if(!f)return;
-  try{const txt=await f.text();const data=JSON.parse(txt);
-    if(!confirm('将导入 '+(data.accounts||[]).length+' 个账号到本项目凭据库，继续？')){inp.value='';return}
-    const r=await api('/admin/accounts/import','POST',{accounts:data.accounts});
-    toast('导入 '+r.imported+' 个'+(r.skipped?'，跳过 '+r.skipped:'')+(r.errors&&r.errors.length?'，'+r.errors.length+' 个失败':''));
-    refreshAccounts();loadActivity();
+  try{
+    let txt=await f.text();
+    txt=txt.replace(/^\uFEFF/,''); // 去掉 UTF-8 BOM
+    const data=JSON.parse(txt);
+    // 兼容多种格式：本项目包裹{accounts:[]} / 裸数组[] / 单个凭据{}
+    const guessCount=Array.isArray(data)?data.length:(data.accounts?data.accounts.length:(data.auth?1:0));
+    if(!confirm('将导入约 '+guessCount+' 个账号到本项目凭据库，继续？')){inp.value='';return}
+    // 整包原样发给后端，由后端识别格式（不要只取 data.accounts，裸数组会丢）
+    const r=await api('/admin/accounts/import','POST',data);
+    const okNames=(r.names&&r.names.length)?'（'+r.names.slice(0,5).join('、')+(r.names.length>5?'…':'')+'）':'';
+    let msg='导入 '+r.imported+' 个'+okNames;
+    if(r.skipped)msg+='，跳过 '+r.skipped;
+    if(r.errors&&r.errors.length)msg+='，'+r.errors.length+' 个失败';
+    if(r.imported===0)msg+=' — 未识别到有效凭据，请确认文件格式';
+    toast(msg);
+    await refreshAccounts();loadActivity();
   }catch(e){toast('导入失败: '+e.message)}
   inp.value='';
 }
