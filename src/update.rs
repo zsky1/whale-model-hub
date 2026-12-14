@@ -14,7 +14,20 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const REPO: &str = "zsky1/whale-model-hub";
-const API_LATEST: &str = "https://api.github.com/repos/zsky1/whale-model-hub/releases/latest";
+
+/// GitHub API 基址。默认官方 API；内网/镜像环境可用 `WHALE_UPDATE_API` 指向自建代理，
+/// 同时也让 CI 能用本地 mock 服务完整跑通「下载 → 替换 → 重启」。
+fn api_base() -> String {
+    std::env::var("WHALE_UPDATE_API")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://api.github.com".to_string())
+}
+
+fn latest_url() -> String {
+    format!("{}/repos/{}/releases/latest", api_base(), REPO)
+}
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -133,7 +146,7 @@ struct Latest {
 }
 
 fn fetch_latest() -> Result<Latest, String> {
-    let body = http_get(API_LATEST)?;
+    let body = http_get(&latest_url())?;
     let v: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("解析 Release 数据失败: {}", e))?;
     if v.get("tag_name").is_none() {
