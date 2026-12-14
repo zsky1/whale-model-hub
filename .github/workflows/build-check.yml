@@ -46,3 +46,48 @@ jobs:
         run: |
           ls -l target/release/whale-model-hub* || true
           test -f target/release/whale-model-hub.exe -o -f target/release/whale-model-hub
+      # 真实跑一遍更新接口：验证 GitHub Release 解析、版本比对、错误分支与页面控件都在。
+      - name: Smoke test update endpoints
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export WHALE_DATA_DIR="$RUNNER_TEMP/whale-data"
+          export WHALE_LOCK_PORT=18960
+          mkdir -p "$WHALE_DATA_DIR"
+          ./target/release/whale-model-hub --port 18970 --admin-port 18971 --no-browser &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -sf -o /dev/null http://127.0.0.1:18971/health; then break; fi
+            sleep 0.5
+          done
+          curl -s http://127.0.0.1:18971/health; echo
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error, sys
+          B='http://127.0.0.1:18971'
+          d=json.load(urllib.request.urlopen(B+'/admin/update/check', data=b'{}', timeout=60))
+          print('check ->', {k: d.get(k) for k in ('currentVersion','latestVersion','hasUpdate','autoInstall','error')})
+          assert d.get('currentVersion'), 'currentVersion 缺失'
+          if d.get('error'):
+              print('WARN: 运行器访问 GitHub 失败，跳过版本比较断言')
+          else:
+              assert isinstance(d.get('latestVersion'), str) and d['latestVersion'], 'latestVersion 缺失'
+              assert isinstance(d.get('hasUpdate'), bool), 'hasUpdate 类型错误'
+          st=json.load(urllib.request.urlopen(B+'/admin/update/status'))
+          print('status job ->', st['job']['status'], 'current', st['currentVersion'])
+          assert st['job']['status']=='idle', '初始任务状态应为 idle'
+          # 版本不一致必须被拒绝（错误分支）
+          req=urllib.request.Request(B+'/admin/update/apply', data=b'{"version":"9.9.9"}',
+                                     headers={'Content-Type':'application/json'})
+          try:
+              urllib.request.urlopen(req, timeout=60)
+              print('FAIL: apply 未拒绝错误版本'); sys.exit(1)
+          except urllib.error.HTTPError as e:
+              body=e.read().decode()
+              print('apply(9.9.9) ->', e.code, body[:120])
+              assert e.code==400, '错误版本应返回 400'
+          html=urllib.request.urlopen(B+'/').read().decode()
+          assert 'id="updBtn"' in html and 'id="updateModal"' in html, '页面缺少更新控件'
+          print('UI ok: 更新按钮与弹窗已嵌入')
+          PY
