@@ -83,7 +83,19 @@ pub fn responses_to_openai(v: &Value) -> Value {
                         Value::Array(parts)
                     }
                 },
-                None => Value::String(inner.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string()),
+                // 无 content 字段时：可能是独立图片元素 {type:input_image,image_url:...}
+                // 或 {type:input_text,text:...}，用 content_blocks 统一解析，避免丢图。
+                None => {
+                    let (t, imgs) = content_blocks(Some(inner));
+                    if imgs.is_empty() {
+                        let direct = inner.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                        Value::String(if direct.is_empty() { t } else { direct.to_string() })
+                    } else {
+                        let mut parts = vec![json!({"type":"text","text":t})];
+                        parts.extend(imgs);
+                        Value::Array(parts)
+                    }
+                },
             };
             messages.push(json!({"role":role,"content":content}));
         },
@@ -123,16 +135,34 @@ fn content_blocks(content: Option<&Value>) -> (String, Vec<Value>) {
             if ty == "text" || ty == "input_text" || ty == "output_text" {
                 text.push_str(b.get("text").and_then(|t| t.as_str()).unwrap_or(""));
             }
-            else if ty == "image" || ty == "image_url" {
+            // 图片块：兼容四种客户端形态
+            //  - Anthropic: {type:image, source:{type:base64,media_type,data}}
+            //  - OpenAI Chat: {type:image_url, image_url:{url}}
+            //  - Responses:  {type:input_image, image_url:"<url>"}   ← WorkBuddy 实际发出的形态
+            //  - 通用:        {type:image, url:"<url>"}
+            else if ty == "image" || ty == "image_url" || ty == "input_image" {
                 let url = b.get("source").and_then(|s| match s {
                     Value::Object(_) => s.get("data").and_then(|d| d.as_str()).map(|d| {
                         let media = s.get("media_type").and_then(|m| m.as_str()).unwrap_or("image/png");
                         format!("data:{};base64,{}", media, d)
                     }),
                     _ => s.as_str().map(|x| x.to_string()),
-                }).or_else(|| b.get("url").and_then(|u| u.as_str()).map(|x| x.to_string()))
-                  .or_else(|| b.get("image_url").and_then(|i| i.get("url")).and_then(|u| u.as_str()).map(|x| x.to_string()));
-                if let Some(u) = url { images.push(json!({"type":"image_url","image_url":{"url":u}})); }
+                })
+                // Responses 标准：image_url 直接是字符串
+                .or_else(|| b.get("image_url").and_then(|i| match i {
+                    Value::String(s) => Some(s.to_string()),
+                    Value::Object(_) => i.get("url").and_then(|u| u.as_str()).map(|x| x.to_string()),
+                    _ => None,
+                }))
+                .or_else(|| b.get("url").and_then(|u| u.as_str()).map(|x| x.to_string()));
+                if let Some(u) = url {
+                    // 透传 detail（Responses 的 high/low/auto），上游 Chat 支持该字段
+                    let mut part = json!({"type":"image_url","image_url":{"url":u}});
+                    if let Some(detail) = b.get("detail").and_then(|d| d.as_str()) {
+                        part["image_url"]["detail"] = Value::String(detail.to_string());
+                    }
+                    images.push(part);
+                }
             }
         },
         _ => {}

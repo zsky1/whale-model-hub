@@ -116,6 +116,9 @@ pub enum Kind {
     /// 模型级频率限制（如 6004「切换其他模型继续使用」）：账号本身有效，
     /// 仅当前模型此刻超限。换账号/换模型即可用，不应把账号整体拉黑到重置时间。
     ModelRate,
+    /// 上游通道不支持当前输入形态（如 11133 unsupported_image_format）：
+    /// 同一请求在别的账号/通道可用，必须换号重试，不能当作 Client 直接失败。
+    UnsupportedFormat,
 }
 use Kind::*;
 
@@ -163,6 +166,12 @@ pub fn classify(status: u16, text: &str) -> Kind {
         || lower.contains("切换其他模型") || lower.contains("switch to another model") {
         return ModelRate;
     }
+    // 11133 unsupported_image_format：部分上游通道不接受 base64 图片，
+    // 但同一请求换个账号通道就能识别（实测 Xuhuichao/奋斗 可用）。必须换号重试。
+    if states_code(text, "11133") || lower.contains("unsupported_image_format")
+        || lower.contains("unsupported image format") {
+        return UnsupportedFormat;
+    }
     match status {
         429 => SoftRate,
         404 => NotFound,
@@ -175,6 +184,7 @@ pub fn classify(status: u16, text: &str) -> Kind {
 /// 是否值得换号。模型/请求本身的问题换号无意义。
 pub fn failover_worthy(k: Kind) -> bool {
     // 模型级限流换号有意义：别的账号此刻可能还有该模型额度。
+    // UnsupportedFormat 也必须换号：部分通道不支持图片输入，换个通道即可识别。
     !matches!(k, Client | ModelBusy | PolicyReject | ModelNotFound | ModelQueue | NotFound | ChannelReject)
 }
 
@@ -185,7 +195,7 @@ pub fn kind_name(k: Kind) -> &'static str {
         AccountRestricted => "account_restricted", ChannelReject => "channel_reject",
         ModelNotFound => "model_not_found", ModelQueue => "model_queue", NotFound => "not_found",
         GatewayAuth => "gateway_auth", Server => "server", Client => "client",
-        ModelRate => "model_rate",
+        ModelRate => "model_rate", UnsupportedFormat => "unsupported_format",
     }
 }
 
