@@ -215,6 +215,32 @@ impl DoubaoPool {
         before != self.accounts.len()
     }
 
+    /// 用一次额度读数刷新账号字段（不触碰凭据）。
+    pub fn update_quota(&mut self, id: &str, q: &crate::doubao_api::QuotaSnapshot) {
+        if let Some(a) = self.accounts.iter_mut().find(|a| a.id == id) {
+            a.plan = q.plan.clone();
+            a.package_used = q.package_used;
+            a.package_total = q.package_total;
+            a.package_resets_at = q.package_resets_at;
+            a.incentive_used = q.incentive_used;
+            a.incentive_total = q.incentive_total;
+            a.incentive_expires_at = q.incentive_expires_at;
+            a.exhausted = q.exhausted;
+            a.logged_in = true;
+            a.last_checked = now_ms();
+        }
+        self.save();
+    }
+
+    /// 标记账号需要重新登录（会话失效）。
+    pub fn mark_session_dead(&mut self, id: &str, reason: &str) {
+        if let Some(a) = self.accounts.iter_mut().find(|a| a.id == id) {
+            a.logged_in = false;
+            a.last_checked = now_ms();
+        }
+        self.record_failure(id, reason, 0);
+    }
+
     /// 记录一次成功：清除冷却并刷新成功时间。
     pub fn record_success(&mut self, id: &str) {
         let st = self.states.entry(id.to_string()).or_default();

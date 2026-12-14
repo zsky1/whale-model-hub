@@ -1445,6 +1445,11 @@ mod admin {
             return write_json(stream, 200, &state.limiter.snapshot());
         }
 
+        // ---------------- 豆包通道（独立账号池，独立登录） ----------------
+        if path.starts_with("/admin/doubao/") {
+            return handle_doubao_admin(stream, req, path, state);
+        }
+
         // 诊断 doctor（功能等价 DSH doctor）
         if path == "/admin/doctor" && req.method == "GET" {
             let s = state.settings.lock().unwrap();
@@ -1464,6 +1469,222 @@ mod admin {
         }
 
         write_json(stream, 404, &json_err("unknown admin endpoint"));
+    }
+
+    /// 登录成功后写入池：先读额度与昵称，读不到也照常入池（登录态本身有效）。
+    fn doubao_upsert(
+        pool: &mut crate::doubao::DoubaoPool,
+        session: &crate::doubao_auth::Session,
+        nickname: Option<String>,
+    ) -> String {
+        let id = session.account_id();
+        let quota = crate::doubao_api::fetch_quota(session).ok();
+        let name = nickname
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| crate::doubao_api::fetch_account_name(session))
+            .unwrap_or_else(|| "豆包账号".to_string());
+        let now = store::now_ms();
+        let acct = crate::doubao::DoubaoAccount {
+            id: id.clone(),
+            nickname: name,
+            logged_in: true,
+            fingerprint: session.fingerprint.clone(),
+            plan: quota.as_ref().map(|q| q.plan.clone()).unwrap_or_default(),
+            package_used: quota.as_ref().map(|q| q.package_used).unwrap_or(0.0),
+            package_total: quota.as_ref().map(|q| q.package_total).unwrap_or(0.0),
+            package_resets_at: quota.as_ref().map(|q| q.package_resets_at).unwrap_or(0),
+            incentive_used: quota.as_ref().map(|q| q.incentive_used).unwrap_or(0.0),
+            incentive_total: quota.as_ref().map(|q| q.incentive_total).unwrap_or(0.0),
+            incentive_expires_at: quota.as_ref().map(|q| q.incentive_expires_at).unwrap_or(0),
+            exhausted: quota.as_ref().map(|q| q.exhausted).unwrap_or(false),
+            last_checked: now,
+            created_at: 0,
+        };
+        pool.upsert(acct);
+        id
+    }
+
+    /// 豆包通道的所有管理接口。与 WorkBuddy 的账号接口没有共享状态。
+    fn handle_doubao_admin(stream: &mut TcpStream, req: &Request, path: &str, state: &Arc<GatewayState>) {
+        if path == "/admin/doubao/status" && req.method == "GET" {
+            let pool = state.doubao.lock().unwrap();
+            let cfg = state.settings.lock().unwrap().doubao.clone();
+            let logged = pool.accounts.iter().filter(|a| a.logged_in).count();
+            return write_json(stream, 200, &serde_json::json!({
+                "enabled": cfg.enabled,
+                "accounts": pool.len(),
+                "loggedIn": logged,
+                "poolEnabled": pool.pool_enabled,
+                "platform": std::env::consts::OS,
+                "supported": cfg!(windows),
+            }));
+        }
+
+        if path == "/admin/doubao/accounts" && req.method == "GET" {
+            let pool = state.doubao.lock().unwrap();
+            let list = pool.view();
+            return write_json(stream, 200, &serde_json::json!({"accounts": list, "total": list.len()}));
+        }
+
+        if path == "/admin/doubao/login/start" && req.method == "POST" {
+            match crate::doubao_auth::start_qr_login() {
+                Ok(login) => {
+                    let id = format!("login-{}", store::now_ms());
+                    let port = login.port;
+                    crate::doubao_auth::logins().lock().unwrap().insert(id.clone(), login);
+                    return write_json(stream, 200, &serde_json::json!({"ok": true, "loginId": id, "port": port}));
+                }
+                Err(e) => return write_json(stream, 400, &json_err(&e)),
+            }
+        }
+
+        if path == "/admin/doubao/login/poll" && req.method == "POST" {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let login_id = body.get("loginId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if login_id.is_empty() {
+                return write_json(stream, 400, &json_err("缺少 loginId"));
+            }
+            let polled = {
+                let mut all = crate::doubao_auth::logins().lock().unwrap();
+                all.get_mut(&login_id).map(crate::doubao_auth::poll_qr_login)
+            };
+            let Some(result) = polled else {
+                return write_json(stream, 404, &json_err("登录会话不存在或已结束"));
+            };
+            match result {
+                Ok(None) => return write_json(stream, 200, &serde_json::json!({"ok": true, "pending": true})),
+                Ok(Some(session)) => {
+                    // 扫码完成：先关浏览器，再落盘
+                    {
+                        let mut all = crate::doubao_auth::logins().lock().unwrap();
+                        if let Some(mut l) = all.remove(&login_id) {
+                            crate::doubao_auth::stop_qr_login(&mut l);
+                        }
+                    }
+                    let id = session.account_id();
+                    if let Err(e) = crate::doubao_auth::save_session(&id, &session) {
+                        return write_json(stream, 500, &json_err(&e));
+                    }
+                    let id = {
+                        let mut pool = state.doubao.lock().unwrap();
+                        doubao_upsert(&mut pool, &session, None)
+                    };
+                    return write_json(stream, 200, &serde_json::json!({"ok": true, "pending": false, "accountId": id}));
+                }
+                Err(e) => {
+                    let mut all = crate::doubao_auth::logins().lock().unwrap();
+                    if let Some(mut l) = all.remove(&login_id) {
+                        crate::doubao_auth::stop_qr_login(&mut l);
+                    }
+                    return write_json(stream, 400, &json_err(&e));
+                }
+            }
+        }
+
+        if path == "/admin/doubao/login/cancel" && req.method == "POST" {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let login_id = body.get("loginId").and_then(|x| x.as_str()).unwrap_or("");
+            let mut all = crate::doubao_auth::logins().lock().unwrap();
+            if let Some(mut l) = all.remove(login_id) {
+                crate::doubao_auth::stop_qr_login(&mut l);
+            }
+            return write_json(stream, 200, &serde_json::json!({"ok": true}));
+        }
+
+        // 手动粘贴 Cookie（扫码不可用时的兜底）
+        if path == "/admin/doubao/import" && req.method == "POST" {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let raw = body.get("cookie").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if raw.is_empty() {
+                return write_json(stream, 400, &json_err("请粘贴豆包 Cookie"));
+            }
+            let mut session = crate::doubao_auth::Session::from_cookie_string(raw);
+            if !session.is_complete() {
+                return write_json(stream, 400, &json_err(
+                    "Cookie 不完整：至少需要 sessionid、sessionid_ss、sid_tt、uid_tt 四项",
+                ));
+            }
+            if let Some(ua) = body.get("userAgent").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                session.fingerprint.user_agent = ua.to_string();
+            }
+            let nickname = body.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let id = session.account_id();
+            if let Err(e) = crate::doubao_auth::save_session(&id, &session) {
+                return write_json(stream, 500, &json_err(&e));
+            }
+            let id = {
+                let mut pool = state.doubao.lock().unwrap();
+                doubao_upsert(&mut pool, &session, nickname)
+            };
+            return write_json(stream, 200, &serde_json::json!({"ok": true, "accountId": id}));
+        }
+
+        if path == "/admin/doubao/refresh" && req.method == "POST" {
+            let ids: Vec<String> = state.doubao.lock().unwrap().accounts.iter().map(|a| a.id.clone()).collect();
+            let mut refreshed = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            for id in &ids {
+                let Some(session) = crate::doubao_auth::load_session(id) else {
+                    state.doubao.lock().unwrap().mark_session_dead(id, "会话文件缺失或无法解密，请重新登录");
+                    errors.push(format!("{}: 需要重新登录", id));
+                    continue;
+                };
+                match crate::doubao_api::fetch_quota(&session) {
+                    Ok(q) => {
+                        state.doubao.lock().unwrap().update_quota(id, &q);
+                        refreshed += 1;
+                    }
+                    Err(e) => errors.push(format!("{}: {}", id, e)),
+                }
+            }
+            return write_json(stream, 200, &serde_json::json!({
+                "ok": true, "refreshed": refreshed, "errors": errors,
+            }));
+        }
+
+        if path == "/admin/doubao/delete" && req.method == "POST" {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            if id.is_empty() {
+                return write_json(stream, 400, &json_err("缺少 id"));
+            }
+            crate::doubao_auth::delete_session(id);
+            let removed = state.doubao.lock().unwrap().remove(id);
+            return write_json(stream, 200, &serde_json::json!({"ok": removed}));
+        }
+
+        if path == "/admin/doubao/models" && req.method == "GET" {
+            let ids: Vec<String> = state.doubao.lock().unwrap().accounts
+                .iter().filter(|a| a.logged_in).map(|a| a.id.clone()).collect();
+            let mut models = Vec::new();
+            for id in &ids {
+                if let Some(session) = crate::doubao_auth::load_session(id) {
+                    let list = crate::doubao_api::fetch_catalog(&session);
+                    if !list.is_empty() {
+                        models = list;
+                        break;
+                    }
+                }
+            }
+            let source = if models.iter().any(|m| m.source == "remote") { "remote" } else { "static" };
+            if models.is_empty() {
+                models = crate::doubao_api::static_catalog();
+            }
+            let out: Vec<serde_json::Value> = models.iter().map(|m| serde_json::json!({
+                "id": crate::doubao_api::public_model_id(&m.key),
+                "key": m.key,
+                "name": m.name,
+                "provider": "doubao",
+                "taskOnly": m.task_only,
+                "rate": m.rate,
+                "source": m.source,
+            })).collect();
+            return write_json(stream, 200, &serde_json::json!({
+                "models": out, "source": source, "total": out.len(),
+            }));
+        }
+
+        write_json(stream, 404, &json_err("unknown doubao endpoint"));
     }
 
     fn summarize<F: Fn(&UsageEvent) -> String>(events: &[UsageEvent], key: F) -> serde_json::Value {

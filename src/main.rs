@@ -5,6 +5,8 @@
 mod accounts;
 mod config;
 mod doubao;
+mod doubao_api;
+mod doubao_auth;
 mod gateway;
 mod logging;
 mod logo_data;

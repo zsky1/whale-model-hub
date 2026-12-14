@@ -14,6 +14,8 @@ rand = "0.8"
 subtle = "2.5"
 chrono = "0.4"
 ureq = { version = "2", features = ["json"] }
+# 豆包扫码登录需要 CDP（Chrome DevTools Protocol），走本机 ws://127.0.0.1
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = "0.27"
@@ -21,7 +23,7 @@ tao = "0.38"
 png = "0.18"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Security_Cryptography"] }
 
 [profile.release]
 opt-level = "s"
