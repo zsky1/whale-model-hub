@@ -80,9 +80,15 @@ fn response_line(status: u16) -> &'static str {
 }
 
 fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &str, extra: &str) {
+    // 防御：无论调用方传的 extra 是否带结尾换行，都保证 header/body 之间有且仅有一个空行 (\r\n\r\n)。
+    // 之前 extra="Cache-Control:...\r\nX-Accel-Buffering: no" 不带结尾 \r\n，导致拼出的 header
+    // 以单个 \r\n 结束，缺少空行分隔符。严格 HTTP 客户端（如 WorkBuddy/Tauri 内嵌内核）会报
+    // "Missing expected CR after header value" 并回 502。
+    let extra = extra.trim_end_matches("\r\n").trim_end_matches("\n").trim_end_matches("\r");
+    let extra_line = if extra.is_empty() { String::new() } else { format!("{}\r\n", extra) };
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET,POST,DELETE,OPTIONS\r\nConnection: close\r\n{}\r\n",
-        status, response_line(status), content_type, body.as_bytes().len(), extra
+        status, response_line(status), content_type, body.as_bytes().len(), extra_line
     );
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body.as_bytes());
@@ -296,6 +302,19 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
         state.limiter.release(est, 0);
         return write_json(&mut stream, 400, &json_err("invalid json"));
     };
+    // 出站响应格式需与客户端实际发送的格式一致，但只在"明确错配"时才覆盖路径：
+    // 唯一确认的错配是 WorkBuddy 把 Responses 格式 body 打到 /v1/chat/completions
+    // （有 input 无 messages）。此时入站转成 Chat 发给上游，出站必须转回 Responses，
+    // 否则客户端读 chat.completion.chunk 事件 → "没响应"。
+    // 其余情况一律信任路径协议——尤其不能让简单 Anthropic 请求被误判为 Chat，
+    // 否则 Trae/Qoder 的 /v1/messages 会收到 Chat 事件而读不到内容。
+    let shape = protocols::detect_shape(&v);
+    let proto = if shape == Protocol::Responses && proto != Protocol::Responses {
+        crate::logging::info("protocol", &format!("protocol auto-detected: path={:?} body={:?}", proto, shape));
+        Protocol::Responses
+    } else {
+        proto
+    };
     // 是否非流式
     let want_stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let v = protocols::normalize(v, proto);
@@ -340,7 +359,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
         match result {
             Ok(r) => {
                 let out = if proto == Protocol::Anthropic { protocols::openai_to_anthropic_sse(&r.body) }
-                    else { protocols::openai_to_responses_sse(&r.body) };
+                    else { protocols::openai_to_responses_sse(&r.body, &model) };
                 store::append_usage(&UsageEvent {
                     at: store::now_ms(), path: path.clone(), model: model.clone(), key_id: key.id.clone(),
                     key_name: key.name.clone(), account: r.account.clone(), events: r.events.clone(),
@@ -349,7 +368,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
                 });
                 store::bump_key_usage(&key.id, r.body.len() as u64 / 4);
                 state.limiter.release(est, r.body.len() as u64 / 4);
-                write_response(&mut stream, 200, "text/event-stream; charset=utf-8", &out, "Cache-Control: no-cache\r\nX-Accel-Buffering: no");
+                write_response(&mut stream, 200, "text/event-stream; charset=utf-8", &out, "Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\n");
             }
             Err(e) => {
                 crate::logging::error("chat", &format!("upstream failed (buffered stream) for model {}: {}", model, e));

@@ -188,6 +188,11 @@ pub fn chat_with_failover(
                 pool.record_failure(&account.id, kind, reset);
                 events.push(format!("账号 {} 失败：{} ({})", account.nickname, accounts::kind_name(kind), status));
                 last_error = format!("{} ({}) {}", accounts::kind_name(kind), status, &text.chars().take(160).collect::<String>());
+                // 诊断：4xx 时把实际转发给上游的 body 与响应落盘，便于精确定位协议兼容问题
+                if status >= 400 && status < 500 {
+                    let dump = format!("status={}\nresponse={}\n\nREQUEST_BODY:\n{}\n", status, text, prepared);
+                    let _ = std::fs::write(crate::config::home().join("last-upstream-error.txt"), dump);
+                }
                 if !accounts::failover_worthy(kind) {
                     events.push(format!("{} 换号无意义，停止", accounts::kind_name(kind)));
                     return Err(last_error);

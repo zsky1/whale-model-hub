@@ -60,11 +60,30 @@ pub fn responses_to_openai(v: &Value) -> Value {
     match v.get("input") {
         Some(Value::String(s)) => messages.push(json!({"role":"user","content":s})),
         Some(Value::Array(a)) => for item in a {
-            let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-            let content = match item.get("content") {
+            // Responses 的 input 元素可能带 type=message 包装，内层才是 role/content
+            let inner = if item.get("type").and_then(|t| t.as_str()) == Some("message") { item } else { item };
+            let role = inner.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+            // function_call_output / tool 结果：转成 tool 消息，保留调用链
+            if let Some(cid) = inner.get("call_id").and_then(|c| c.as_str()) {
+                let out = inner.get("output").and_then(|o| o.as_str()).unwrap_or("");
+                let content_str = if out.is_empty() { " ".to_string() } else { out.to_string() };
+                messages.push(json!({"role":"tool","tool_call_id":cid,"content":content_str}));
+                continue;
+            }
+            let content = match inner.get("content") {
                 Some(Value::String(s)) => Value::String(s.clone()),
-                Some(c) => c.clone(),
-                None => Value::String(item.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string()),
+                Some(c) => {
+                    // 关键：用 content_blocks 解析 input_text/output_text/image 等块，
+                    // 绝不能把 Responses 专有块原样塞给上游 OpenAI Chat（会触发 empty content 拒绝）
+                    let (text, images) = content_blocks(Some(c));
+                    if images.is_empty() { Value::String(text) }
+                    else {
+                        let mut parts = vec![json!({"type":"text","text":text})];
+                        parts.extend(images);
+                        Value::Array(parts)
+                    }
+                },
+                None => Value::String(inner.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string()),
             };
             messages.push(json!({"role":role,"content":content}));
         },
@@ -77,7 +96,10 @@ pub fn responses_to_openai(v: &Value) -> Value {
     });
     if let Some(tools) = v.get("tools").and_then(|t| t.as_array()) {
         let converted: Vec<Value> = tools.iter().filter_map(|t| {
-            if t.get("type").and_then(|x| x.as_str()) != Some("function") { return None; }
+            // 兼容两种形态：标准 {type:function,name,...} 与扁平 {name,description,parameters}
+            let has_name = t.get("name").and_then(|x| x.as_str()).is_some();
+            let ty = t.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if !has_name || (ty != "" && ty != "function") { return None; }
             Some(json!({"type":"function","function":{
                 "name": t.get("name").and_then(|x| x.as_str()).unwrap_or("tool"),
                 "description": t.get("description").and_then(|x| x.as_str()).unwrap_or(""),
@@ -97,7 +119,10 @@ fn content_blocks(content: Option<&Value>) -> (String, Vec<Value>) {
         Some(Value::String(s)) => text = s.clone(),
         Some(Value::Array(a)) => for b in a {
             let ty = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
-            if ty == "text" { text.push_str(b.get("text").and_then(|t| t.as_str()).unwrap_or("")); }
+            // 兼容 Responses API 的 input_text / output_text 块类型
+            if ty == "text" || ty == "input_text" || ty == "output_text" {
+                text.push_str(b.get("text").and_then(|t| t.as_str()).unwrap_or(""));
+            }
             else if ty == "image" || ty == "image_url" {
                 let url = b.get("source").and_then(|s| match s {
                     Value::Object(_) => s.get("data").and_then(|d| d.as_str()).map(|d| {
@@ -133,6 +158,54 @@ fn content_is_empty(c: Option<&Value>) -> bool {
     }
 }
 
+/// 深度规范化 content：覆盖所有客户端可能发出的形态。
+/// 返回 (规范化后的 content, 是否实质为空)。
+/// 关键：content 数组里即使混有图片/thinking 块，只要存在空的 text 块，
+/// 上游仍可能判定 "empty content"。这里把每个空 text 块补成空格，
+/// 保证上游看到的任何 text 块都非空。
+fn normalize_content_deep(c: Option<&Value>) -> (Value, bool) {
+    match c {
+        None | Some(Value::Null) => (Value::String(String::new()), true),
+        Some(Value::String(s)) => (Value::String(s.clone()), s.trim().is_empty()),
+        Some(Value::Array(a)) => {
+            if a.is_empty() { return (Value::Array(vec![]), true); }
+            let mut out = Vec::with_capacity(a.len());
+            let mut has_text_block = false;
+            let mut has_nonempty = false;
+            for b in a {
+                let mut blk = b.clone();
+                let ty = blk.get("type").and_then(|t| t.as_str()).unwrap_or("text").to_string();
+                if ty == "text" || ty == "input_text" || ty == "output_text" {
+                    has_text_block = true;
+                    let t = blk.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if t.trim().is_empty() {
+                        if let Some(o) = blk.as_object_mut() { o.insert("text".into(), Value::String(" ".into())); }
+                    } else {
+                        has_nonempty = true;
+                    }
+                } else {
+                    // 图片/thinking/tool_use 等块本身算有效内容
+                    has_nonempty = true;
+                }
+                out.push(blk);
+            }
+            // 只有"全是 text 块且都为空"才算空；补空格后已非空
+            let empty = has_text_block && !has_nonempty;
+            (Value::Array(out), empty)
+        }
+        // content 是对象等异常形态：尽量提取 text，避免原样转发
+        Some(Value::Object(o)) => {
+            let t = o.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let empty = t.trim().is_empty();
+            (Value::String(if empty { " ".into() } else { t }), empty)
+        }
+        Some(v) => {
+            let s = v.to_string();
+            (Value::String(s.clone()), s.trim().is_empty())
+        }
+    }
+}
+
 /// 清洗对话历史，避免上游 11151 "a message has empty content"。
 ///
 /// 上游（WorkBuddy/Copilot）要求每条 message 的 content 非空；而 OpenAI 客户端
@@ -150,48 +223,114 @@ fn sanitize_messages(v: &mut Value) {
     let Some(arr) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) else { return };
     let original = arr.len();
     let mut kept: Vec<Value> = Vec::with_capacity(original);
+    let mut systems: Vec<Value> = Vec::new();
     let mut padded = 0usize;
     let mut dropped = 0usize;
-    for (idx, m) in arr.iter().enumerate() {
+    let mut cleaned = 0usize;
+    for m in arr.iter() {
         let mut msg = m.clone();
-        let empty = content_is_empty(msg.get("content"));
-        if !empty { kept.push(msg); continue; }
 
+        // 通用字段规范化：不同 IDE 会带各自特有的可选字段，上游 gate 不一定接受。
+        // 这些字段在「请求」里没有语义（只在响应里出现），一律剥掉，避免各客户端各自踩坑。
+        if let Some(o) = msg.as_object_mut() {
+            if o.remove("reasoning_content").is_some() { cleaned += 1; }
+            if o.get("tool_calls").and_then(|t| t.as_array()).map(|a| a.is_empty()).unwrap_or(false) {
+                o.remove("tool_calls"); cleaned += 1;
+            }
+        }
+
+        // 深度规范化 content：无论客户端发的是 null/空串/空数组/空text块/对象，
+        // 都转成上游可接受形态，并返回"实质为空"用于后续丢弃/补位决策。
+        let (new_content, empty) = normalize_content_deep(msg.get("content"));
+        if let Some(o) = msg.as_object_mut() { o.insert("content".into(), new_content); }
+
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        let is_system = role == "system";
         let has_tools = msg.get("tool_calls").and_then(|t| t.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
             || msg.get("tool_call_id").and_then(|t| t.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-            || msg.get("reasoning_content").and_then(|r| r.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
             || msg.get("function_call").is_some();
-        // system 必须保留在首位；其余空消息可安全丢弃
-        let is_system = idx == 0 && msg.get("role").and_then(|r| r.as_str())
-            .map(|r| r.trim().eq_ignore_ascii_case("system")).unwrap_or(false);
-        if has_tools || is_system {
-            if let Some(o) = msg.as_object_mut() { o.insert("content".into(), Value::String(" ".into())); }
-            padded += 1;
-            kept.push(msg);
-        } else {
-            dropped += 1;
+
+        if empty {
+            if has_tools || is_system {
+                if let Some(o) = msg.as_object_mut() { o.insert("content".into(), Value::String(" ".into())); }
+                padded += 1;
+            } else {
+                // 完全空的普通消息（无工具链、非 system）可安全丢弃
+                dropped += 1;
+                continue;
+            }
         }
+        // system 一律提到最前：部分 IDE 把 system 放在中间，上游会拒绝非首位 system
+        if is_system { systems.push(msg); } else { kept.push(msg); }
     }
-    if dropped > 0 || padded > 0 {
-        crate::logging::info("protocol", &format!("sanitize messages: {} -> {} (padded {} empty tool/system, dropped {} empty)", original, kept.len(), padded, dropped));
+    if !systems.is_empty() {
+        systems.extend(kept);
+        kept = systems;
+    }
+    if dropped > 0 || padded > 0 || cleaned > 0 {
+        crate::logging::info("protocol", &format!(
+            "sanitize messages: {} -> {} (padded {} empty tool/system, dropped {} empty, cleaned {} fields)",
+            original, kept.len(), padded, dropped, cleaned));
     }
     *arr = kept;
 }
 
-/// 归一化：剥掉 workbuddy/ 前缀，清洗空 content 消息，强制 stream。
-/// system 头注入由上游层 ensure_system_head 负责。
+/// 顶层字段通用规范化：让任意 OpenAI 兼容客户端（WorkBuddy/Qoder/Trae/DSH/SDK）
+/// 的配置都能被上游接受，不针对单一客户端打补丁。
+fn normalize_top_level(obj: &mut serde_json::Map<String, Value>) {
+    // 1) 模型名：剥掉任何工作区前缀（兼容 workbuddy/、buddy/ 及未知自定义前缀）
+    if let Some(m) = obj.get("model").and_then(|m| m.as_str()) {
+        let bare = match m.split_once('/') {
+            Some((p, rest)) if p.eq_ignore_ascii_case("workbuddy") || p.eq_ignore_ascii_case("buddy") => rest,
+            _ => m,
+        };
+        obj.insert("model".into(), Value::String(bare.into()));
+    }
+    // 2) max_completion_tokens（新 OpenAI 参数）→ max_tokens（上游只认后者）
+    if !obj.contains_key("max_tokens") {
+        if let Some(n) = obj.get("max_completion_tokens").cloned() {
+            obj.insert("max_tokens".into(), n);
+        }
+    }
+    obj.remove("max_completion_tokens");
+    // 3) 剥掉上游 gate 不接受 / 无语义的可选字段
+    //    n>1、logprobs、top_logprobs、user、seed、service_tier、store、metadata 等
+    //    不同 IDE 默认行为不同，统一移除可避免"某个客户端一配就报错"。
+    for k in ["n", "logprobs", "top_logprobs", "user", "seed", "service_tier",
+              "store", "metadata", "modalities", "audio", "prediction", "stream_options"] {
+        obj.remove(k);
+    }
+}
+
+/// 归一化：三协议统一收敛为上游可接受的 OpenAI Chat 形态。
+/// 这是唯一的通用入口——所有客户端、所有协议都经过这里，
+/// 因此一次修复即对所有 IDE 生效，不需要逐个适配。
 pub fn normalize(mut v: Value, proto: Protocol) -> Value {
+    // proto 由 gateway 层确定（路径 + 明确的 Responses 错配检测），此处只按它做入站转换。
+    // 不再二次 detect_shape 覆盖，否则结构简单的 Anthropic 请求会被误判为 Chat。
     if proto == Protocol::Anthropic { v = anthropic_to_openai(&v); }
     else if proto == Protocol::Responses { v = responses_to_openai(&v); }
     if let Some(obj) = v.as_object_mut() {
-        if let Some(m) = obj.get("model").and_then(|m| m.as_str()) {
-            let bare = m.strip_prefix("workbuddy/").or_else(|| m.strip_prefix("buddy/")).unwrap_or(m);
-            obj.insert("model".into(), Value::String(bare.into()));
-        }
+        normalize_top_level(obj);
+        // stream 由上游层强制设为 true（上游不支持非流式），这里不干预客户端意图。
     }
-    // 关键：转发前清洗空 content，避免上游 11151 拒绝整批请求
+    // 关键：转发前清洗空 content 消息，避免上游 11151 拒绝整批请求
     sanitize_messages(&mut v);
     v
+}
+
+/// 按 body 结构推断真实协议，避免"格式与路径不符"导致上游拒绝。
+pub fn detect_shape(v: &Value) -> Protocol {
+    let Some(obj) = v.as_object() else { return Protocol::Chat };
+    // Responses 特征：顶层 input + instructions/include/reasoning，且没有 messages
+    let has_input = obj.contains_key("input");
+    let has_messages = obj.get("messages").and_then(|m| m.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+    if has_input && !has_messages { return Protocol::Responses; }
+    // Anthropic 特征：顶层 system 字符串 + messages，且带 anthropic 专属字段
+    if obj.contains_key("anthropic_version") || obj.get("system").map(|s| s.is_string()).unwrap_or(false) {
+        return Protocol::Anthropic;
+    }
+    Protocol::Chat
 }
 
 /// 从 OpenAI SSE 帧中提取所有 delta 文本与 tool_calls 增量。
@@ -259,28 +398,92 @@ pub fn openai_to_anthropic_sse(sse: &str) -> String {
 }
 
 /// OpenAI SSE -> Responses SSE。
-pub fn openai_to_responses_sse(sse: &str) -> String {
+///
+/// 关键：`response.completed` 的 `response` 必须是完整对象，含 `output` 数组。
+/// WorkBuddy 客户端在收到 completed 后执行 `response.output.map(...)`，
+/// 旧实现只发 {"id","status"} 导致 output 为 undefined →
+/// "Cannot read properties of undefined (reading 'map')"。
+pub fn openai_to_responses_sse(sse: &str, model: &str) -> String {
+    // 第一遍：收集完整文本 / tool_calls / usage，供 completed 的 output 使用
+    let mut full_text = String::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut usage_raw: Option<Value> = None;
+    for frame in sse.split("\n\n") {
+        let data = frame.lines().find(|l| l.starts_with("data:")).map(|l| l[5..].trim()).unwrap_or("");
+        if data.is_empty() || data == "[DONE]" { continue; }
+        let Some(d) = parse_frame(data) else { continue };
+        full_text.push_str(&d.text);
+        if let Some(u) = d.usage { usage_raw = Some(u); }
+        for tc in d.tool_calls {
+            let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            while tool_calls.len() <= idx {
+                tool_calls.push(json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
+            }
+            let slot = &mut tool_calls[idx];
+            if let Some(id) = tc.get("id").and_then(|x| x.as_str()) { if !id.is_empty() { slot["id"] = json!(id); } }
+            if let Some(f) = tc.get("function") {
+                if let Some(n) = f.get("name").and_then(|x| x.as_str()) { if !n.is_empty() { slot["function"]["name"] = json!(n); } }
+                if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
+                    if !a.is_empty() {
+                        let cur = slot["function"]["arguments"].as_str().unwrap_or("").to_string();
+                        slot["function"]["arguments"] = json!(format!("{}{}", cur, a));
+                    }
+                }
+            }
+        }
+    }
+    let mut output: Vec<Value> = vec![json!({
+        "id":"msg_whale","type":"message","status":"completed","role":"assistant",
+        "content":[{"type":"output_text","text":full_text,"annotations":[]}]
+    })];
+    for (i, tc) in tool_calls.iter().enumerate() {
+        output.push(json!({
+            "id": format!("fc_whale_{}", i), "type":"function_call", "status":"completed",
+            "call_id": tc.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+            "name": tc["function"]["name"], "arguments": tc["function"]["arguments"],
+        }));
+    }
+    let usage = match usage_raw {
+        Some(u) => json!({
+            "input_tokens": u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(|x| x.as_u64()).unwrap_or(0),
+            "output_tokens": u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(|x| x.as_u64()).unwrap_or(0),
+            "total_tokens": u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        }),
+        None => json!({"input_tokens":0,"output_tokens":0,"total_tokens":0}),
+    };
+    let completed_response = json!({
+        "id":"resp_whale","object":"response","created_at":0,"status":"completed","model":model,
+        "output":output,"usage":usage,"parallel_tool_calls":true,"tool_choice":"auto","tools":[],
+        "temperature":1,"top_p":1,"max_output_tokens":0,"incomplete_details":null,
+        "instructions":null,"metadata":{},
+    });
+    let make_completed = |seq: u32| -> String {
+        format!("event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_number\":{},\"response\":{}}}\n\n", seq, completed_response)
+    };
+
+    // 第二遍：逐帧发文本 delta；[DONE] 时补发完整 completed
     let mut out = String::new();
     let mut seq = 0u32;
+    let mut completed_sent = false;
     for frame in sse.split("\n\n") {
         let data = frame.lines().find(|l| l.starts_with("data:")).map(|l| l[5..].trim()).unwrap_or("");
         if data.is_empty() { continue; }
         if data == "[DONE]" {
-            out.push_str(&format!("event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_number\":{},\"response\":{{\"id\":\"resp_whale\",\"status\":\"completed\"}}}}\n\n", seq));
-            seq += 1;
+            out.push_str(&make_completed(seq)); seq += 1; completed_sent = true;
             continue;
         }
         let Some(d) = parse_frame(data) else { continue };
         if !d.text.is_empty() {
-            out.push_str(&format!("event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"sequence_number\":{},\"item_id\":\"msg_whale\",\"delta\":{}}}\n\n", seq, serde_json::to_string(&d.text).unwrap()));
+            out.push_str(&format!("event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"sequence_number\":{},\"item_id\":\"msg_whale\",\"output_index\":0,\"content_index\":0,\"delta\":{}}}\n\n", seq, serde_json::to_string(&d.text).unwrap()));
             seq += 1;
         }
         for tc in &d.tool_calls {
-            out.push_str(&format!("event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"sequence_number\":{},\"item\":{{\"type\":\"function_call\",\"name\":\"{}\"}}}}\n\n",
-                seq, tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("")));
+            let name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("");
+            out.push_str(&format!("event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"sequence_number\":{},\"output_index\":1,\"item\":{{\"type\":\"function_call\",\"id\":\"fc_whale\",\"call_id\":\"fc_whale\",\"name\":\"{}\"}}}}\n\n", seq, name));
             seq += 1;
         }
     }
+    if !completed_sent { out.push_str(&make_completed(seq)); }
     out
 }
 
