@@ -113,6 +113,9 @@ fn save_states(states: &HashMap<String, State>) {
 pub enum Kind {
     HardCredit, SoftRate, ModelBusy, SessionDead, PolicyReject, AccountRestricted,
     ChannelReject, ModelNotFound, ModelQueue, NotFound, GatewayAuth, Server, Client,
+    /// 模型级频率限制（如 6004「切换其他模型继续使用」）：账号本身有效，
+    /// 仅当前模型此刻超限。换账号/换模型即可用，不应把账号整体拉黑到重置时间。
+    ModelRate,
 }
 use Kind::*;
 
@@ -153,8 +156,12 @@ pub fn classify(status: u16, text: &str) -> Kind {
     if states_code(text, "6020") || states_code(text, "6021") || states_code(text, "6022") || lower.contains("queue") {
         return ModelQueue;
     }
-    if states_code(text, "6004") || lower.contains("frequency limit") || lower.contains("rate limit") {
-        return SoftRate;
+    // 6004「使用量超出频率限制 / 切换其他模型继续使用」是模型级软限制：
+    // 账号凭据有效、其它模型仍可用，绝不能当作账号级限流拉黑到重置时间。
+    // 没有明确账号级限流信号（账号受限/积分耗尽/会话失效）时一律归为 ModelRate。
+    if states_code(text, "6004") || lower.contains("frequency limit") || lower.contains("rate limit")
+        || lower.contains("切换其他模型") || lower.contains("switch to another model") {
+        return ModelRate;
     }
     match status {
         429 => SoftRate,
@@ -167,6 +174,7 @@ pub fn classify(status: u16, text: &str) -> Kind {
 
 /// 是否值得换号。模型/请求本身的问题换号无意义。
 pub fn failover_worthy(k: Kind) -> bool {
+    // 模型级限流换号有意义：别的账号此刻可能还有该模型额度。
     !matches!(k, Client | ModelBusy | PolicyReject | ModelNotFound | ModelQueue | NotFound | ChannelReject)
 }
 
@@ -177,6 +185,7 @@ pub fn kind_name(k: Kind) -> &'static str {
         AccountRestricted => "account_restricted", ChannelReject => "channel_reject",
         ModelNotFound => "model_not_found", ModelQueue => "model_queue", NotFound => "not_found",
         GatewayAuth => "gateway_auth", Server => "server", Client => "client",
+        ModelRate => "model_rate",
     }
 }
 
@@ -404,7 +413,10 @@ impl AccountPool {
         let s = self.states.entry(id.to_string()).or_default();
         s.last_error = Some(kind_name(kind).to_string());
         match kind {
-            SoftRate | HardCredit => {
+            // 限流/频率限制：一律尊重上游 resetAt。带明确恢复时间的（如
+            // 6004「次日 00:05 重置」）按真实时间冷却；没有 resetAt 才用默认 30 分钟。
+            // 误判的短冷却靠「重新探测」纠正 —— 见 probe_all_accounts / accounts/refresh。
+            SoftRate | HardCredit | ModelRate => {
                 s.cooldown_until = reset_ms.unwrap_or_else(|| now_ms() + 30 * 60 * 1000);
                 if kind == HardCredit { s.exhausted = true; }
             }

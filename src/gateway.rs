@@ -628,12 +628,16 @@ pub fn probe_account_state(state: &Arc<GatewayState>, account_id: &str) {
     }
 }
 
-/// 定时全量探测：只查当前"看起来可用"或"从未查过"的账号。
-/// 已知冷却/停权/积分耗尽的账号跳过，等冷却到期后再查，避免浪费真实额度。
+/// 定时全量探测：重测所有入池账号的真实状态。
+/// 关键：不能跳过冷却中的账号 —— 否则一次误判（如模型级频率限制 6004 被当成
+/// 账号限流写入冷却）会让账号永久卡在"限流"显示，定时任务再也纠正不了。
+/// 真实限流的账号重测仍会拿到上游 resetAt，冷却会被刷新到正确时间，不会误清除。
+/// 只用极小请求（max_tokens=1）探测，成本可控。
 pub fn probe_all_accounts(state: &Arc<GatewayState>) -> usize {
     let ids: Vec<String> = {
         let pool = state.pool.lock().unwrap();
-        pool.accounts.iter().filter(|a| !pool.is_unavailable_known(&a.id))
+        pool.accounts.iter()
+            .filter(|a| pool.pool_members.is_empty() || pool.pool_members.contains(&a.id))
             .map(|a| a.id.clone()).collect()
     };
     for id in &ids { probe_account_state(state, &id); }
@@ -687,8 +691,10 @@ mod admin {
                 pool.rescan(&regions);
                 pool.pool_enabled = enabled;
                 pool.safety_line = line;
-                // 只探测从未真实检测过的账号；已有限流记录的不覆盖
-                pool.accounts.iter().filter(|a| pool.needs_probe(&a.id))
+                // 重测所有入池账号（含冷却中的）。只对从未测过账号做探测会导致
+                // 误判的限流冷却永远无法被纠正 —— 用户点"重新扫描"却毫无变化。
+                pool.accounts.iter()
+                    .filter(|a| pool.pool_members.is_empty() || pool.pool_members.contains(&a.id))
                     .map(|a| a.id.clone()).collect()
             };
             for id in &pending { probe_account_state(state, id); }
