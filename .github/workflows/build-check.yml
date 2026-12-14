@@ -23,10 +23,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS 只做代码级支持：本账号分配不到 macOS 运行器（排队超时被取消），
+        # 留在矩阵里只会让每次 CI 都变成 cancelled。需要时用
+        #   ENABLE_MACOS_BUILD=true 手动触发，或在 Mac 上本地 cargo build。
         os: [windows-latest, ubuntu-latest]
-        include:
-          - os: macos-latest
-            experimental: true
     steps:
       - uses: actions/checkout@v4
       - name: Setup Rust

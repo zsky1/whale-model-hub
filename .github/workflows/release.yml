@@ -122,7 +122,9 @@ jobs:
   build-macos:
     name: 构建 macOS Universal 包
     needs: prepare
-    # 免费账户私有仓库的 macOS 运行器额度有限，失败不阻塞 Windows 安装包发布
+    # 该账号分配不到 macOS 运行器：默认跳过，避免每次发布都变成 cancelled。
+    # 有 Mac 机器时可在本机打包后手动上传；或设置仓库变量 ENABLE_MACOS_BUILD=true 让 CI 尝试。
+    if: vars.ENABLE_MACOS_BUILD == 'true'
     continue-on-error: true
     runs-on: macos-14
     env:

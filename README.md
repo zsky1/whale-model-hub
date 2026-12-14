@@ -26,7 +26,8 @@
 
 - **最新版本页面**：https://github.com/zsky1/whale-model-hub/releases/latest
 - **全部版本列表**：https://github.com/zsky1/whale-model-hub/releases
-- **v1.0.0 版本页**：https://github.com/zsky1/whale-model-hub/releases/tag/v1.0.0
+- **v1.1.0 版本页**（豆包通道 + 三平台）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.1.0
+- **v1.0.0 版本页**（首个版本）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.0.0
 
 每个版本页都包含：安装包附件 + 该版本的完整更新说明（来自 `CHANGELOG.md`）。
 
@@ -70,7 +71,7 @@ Whale Model Hub 把这些差异全部收拢：
 | **渠道兼容** | 自动适配并脱敏各类第三方客户端的 system 提示词，绕过上游渠道校验（`11128` 等），WorkBuddy / Qoder / Trae / DSH 等均可使用 |
 | **深度思考模型** | 正确处理 `reasoning_content`，推理模型的输出不会丢失 |
 | **单实例锁** | 通过独立锁端口防止重复启动，占用时自动顺延端口 |
-| **跨平台** | 单 exe；macOS 提供 Universal `.app` / `.dmg` 自动构建 |
+| **跨平台** | Windows 单 exe + 安装器、Linux 单二进制、macOS 托盘支持；macOS 安装包需在 Mac 上打包（构建脚本已就绪） |
 
 ---
 
