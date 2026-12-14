@@ -1601,7 +1601,8 @@ mod admin {
                 "loggedIn": logged,
                 "poolEnabled": pool.pool_enabled,
                 "platform": std::env::consts::OS,
-                "supported": cfg!(windows),
+                "supported": true,
+                "seal": if cfg!(windows) { "dpapi" } else { "aes-256-gcm" },
             }));
         }
 

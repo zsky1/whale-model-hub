@@ -198,8 +198,10 @@ pub fn user_home() -> PathBuf {
 
 /// 可移植数据目录。优先级：
 ///   1) 环境变量 WHALE_DATA_DIR（部署/测试可覆盖）
-///   2) exe 同级 data/（便携版核心：数据永远跟着程序走，与启动方式/工作目录无关）
-///   3) USERPROFILE/.whale（最后的兜底）
+///   2) macOS `.app` 包：~/Library/Application Support/WhaleModelHub/data
+///      （包内可能只读：直接从 .dmg 运行会被 Gatekeeper 做只读重定位）
+///   3) exe 同级 data/（便携版核心：数据永远跟着程序走，与启动方式/工作目录无关）
+///   4) USERPROFILE/.whale（最后的兜底）
 ///
 /// 注意：**绝不使用当前工作目录(CWD)**。曾用相对路径 "data"（基于 CWD）作为高优先级，
 /// 导致从双击/快捷方式/不同目录启动时数据落到不同位置，表现为「重开后数据全丢」。
@@ -213,6 +215,24 @@ pub fn home() -> PathBuf {
     if let Ok(d) = std::env::var("WHALE_DATA_DIR") {
         let p = PathBuf::from(d);
         if p.is_dir() || fs::create_dir_all(&p).is_ok() { chosen = Some(p); }
+    }
+    // macOS .app：写入包内可能失败（只读挂载 / 签名校验），改用用户数据目录。
+    #[cfg(target_os = "macos")]
+    {
+        if chosen.is_none() {
+            if let Ok(exe) = std::env::current_exe() {
+                if exe.to_string_lossy().contains(".app/Contents/MacOS/") {
+                    if let Ok(home) = std::env::var("HOME") {
+                        let p = PathBuf::from(home)
+                            .join("Library")
+                            .join("Application Support")
+                            .join("WhaleModelHub")
+                            .join("data");
+                        if p.is_dir() || fs::create_dir_all(&p).is_ok() { chosen = Some(p); }
+                    }
+                }
+            }
+        }
     }
     // exe 同级 data/：唯一固定锚点，不依赖 CWD。
     if chosen.is_none() {
@@ -274,7 +294,7 @@ pub fn doubao_accounts_path() -> PathBuf { doubao_dir().join("accounts.json") }
 /// 豆包账号运行时状态（冷却 / 最近错误）
 pub fn doubao_states_path() -> PathBuf { doubao_dir().join("states.json") }
 
-/// 单个账号的密封凭据（DPAPI，Windows）
+/// 单个账号的密封凭据（Windows DPAPI；macOS / Linux 为 AES-256-GCM 密文）
 pub fn doubao_session_path(id: &str) -> PathBuf {
     let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     doubao_dir().join("sessions").join(format!("{}.bin", if safe.is_empty() { "default" } else { &safe }))

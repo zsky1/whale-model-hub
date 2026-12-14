@@ -1,4 +1,4 @@
-//! 豆包凭据：会话存储（Windows DPAPI 密封）、浏览器扫码登录（CDP）、手动粘贴 Cookie。
+//! 豆包凭据：会话密封（Windows DPAPI / macOS·Linux AES-256-GCM）、浏览器扫码登录（CDP）、手动粘贴 Cookie。
 //!
 //! 与 WorkBuddy 的 OAuth 凭据完全隔离：豆包凭据写在 `data/doubao/sessions/*.bin`，
 //! 删除或损坏都不会影响 WorkBuddy 账号池。
@@ -63,7 +63,11 @@ impl Session {
     }
 }
 
-// ---------------- DPAPI 密封（仅 Windows） ----------------
+// ---------------- 凭据密封 ----------------
+//
+// Windows：DPAPI（当前用户作用域），主密钥由系统托管，换账户或换机器都解不开。
+// macOS / Linux：没有 DPAPI，改用 AES-256-GCM，密钥放在 `data/doubao/credentials.key`
+// 并强制 0600，密文与密钥分离；文件被拷到别的机器同样解不开。
 
 #[cfg(windows)]
 mod dpapi {
@@ -122,7 +126,92 @@ mod dpapi {
     }
 }
 
-/// 落盘格式：DPAPI 密封后的 JSON。凭据明文绝不写盘。
+/// 非 Windows 的密封实现：AES-256-GCM，密钥单独落盘且 0600。
+#[cfg(not(windows))]
+mod aes_seal {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use rand::RngCore;
+    use std::fs;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    const MAGIC: &[u8; 4] = b"WHL1";
+    const NONCE_LEN: usize = 12;
+
+    fn key_path() -> PathBuf {
+        crate::config::doubao_dir().join("credentials.key")
+    }
+
+    /// 已经存在的密钥文件 mode 不会被 OpenOptions 改写，单独收紧一次。
+    pub fn restrict(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+    }
+
+    /// 读取本机密钥；第一次使用时生成 32 字节随机密钥。
+    fn load_or_create_key() -> Result<[u8; 32], String> {
+        let path = key_path();
+        if let Ok(raw) = fs::read(&path) {
+            if raw.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&raw);
+                return Ok(key);
+            }
+        }
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建密钥目录失败: {}", e))?;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path).map_err(|e| format!("创建密钥失败: {}", e))?;
+        f.write_all(&key).map_err(|e| format!("写入密钥失败: {}", e))?;
+        drop(f);
+        restrict(&path);
+        Ok(key)
+    }
+
+    pub fn seal(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let key = load_or_create_key()?;
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("初始化加密器失败: {}", e))?;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plain)
+            .map_err(|_| "AES-256-GCM 加密失败".to_string())?;
+        let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ct.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn open(sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() <= MAGIC.len() + NONCE_LEN || &sealed[..MAGIC.len()] != MAGIC {
+            return None;
+        }
+        let key = load_or_create_key().ok()?;
+        let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+        let nonce = Nonce::from_slice(&sealed[MAGIC.len()..MAGIC.len() + NONCE_LEN]);
+        cipher.decrypt(nonce, &sealed[MAGIC.len() + NONCE_LEN..]).ok()
+    }
+}
+
+/// 落盘格式：密封后的 JSON。凭据明文绝不写盘。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SealedSession {
     cookie: String,
@@ -132,7 +221,20 @@ struct SealedSession {
     fingerprint: DoubaoFingerprint,
 }
 
-/// 保存会话。非 Windows 直接返回错误（豆包通道只支持 Windows）。
+/// 会话文件同样收紧到 0600（Windows 上是当前用户 ACL，无需额外处理）。
+fn restrict_session_file(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// 保存会话：Windows 用 DPAPI，其它平台用 AES-256-GCM。
 pub fn save_session(id: &str, session: &Session) -> Result<(), String> {
     let path = crate::config::doubao_session_path(id);
     if let Some(parent) = path.parent() {
@@ -146,38 +248,31 @@ pub fn save_session(id: &str, session: &Session) -> Result<(), String> {
     let json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
 
     #[cfg(windows)]
-    {
-        let sealed = dpapi::protect(&json).ok_or_else(|| "DPAPI 加密失败".to_string())?;
-        fs::write(&path, sealed).map_err(|e| format!("写入会话失败: {}", e))?;
-        Ok(())
-    }
+    let sealed = dpapi::protect(&json).ok_or_else(|| "DPAPI 加密失败".to_string())?;
     #[cfg(not(windows))]
-    {
-        let _ = json;
-        Err("豆包通道当前仅支持 Windows".into())
-    }
+    let sealed = aes_seal::seal(&json)?;
+
+    fs::write(&path, sealed).map_err(|e| format!("写入会话失败: {}", e))?;
+    restrict_session_file(&path);
+    Ok(())
 }
 
-/// 读取会话。文件不存在/解密失败都返回 None，由调用方提示重新登录。
+/// 读取会话。文件不存在 / 换机器 / 换账户解不开，都返回 None，由调用方提示重新登录。
 pub fn load_session(id: &str) -> Option<Session> {
     let path = crate::config::doubao_session_path(id);
     let raw = fs::read(&path).ok()?;
 
     #[cfg(windows)]
-    {
-        let json = dpapi::unprotect(&raw)?;
-        let sealed: SealedSession = serde_json::from_slice(&json).ok()?;
-        return Some(Session {
-            cookie_header: sealed.cookie,
-            pairs: sealed.pairs,
-            fingerprint: sealed.fingerprint,
-        });
-    }
+    let json = dpapi::unprotect(&raw)?;
     #[cfg(not(windows))]
-    {
-        let _ = raw;
-        None
-    }
+    let json = aes_seal::open(&raw)?;
+
+    let sealed: SealedSession = serde_json::from_slice(&json).ok()?;
+    Some(Session {
+        cookie_header: sealed.cookie,
+        pairs: sealed.pairs,
+        fingerprint: sealed.fingerprint,
+    })
 }
 
 pub fn delete_session(id: &str) {
@@ -200,7 +295,42 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// 候选浏览器路径：Chrome 优先，Edge 兜底。
+/// 显式指定的浏览器可执行文件，优先于所有自动探测。
+///
+/// 服务器、AppImage、非标准安装位置都可以用它兜底。
+fn env_browser() -> Option<PathBuf> {
+    for var in ["WHALE_DOUBAO_CHROME", "DSH_DOUBAO_CHROME"] {
+        if let Ok(v) = std::env::var(var) {
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(v);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// 在 PATH 里按名字找可执行文件（Linux 的 snap / 包管理器安装会落在这里）。
+fn from_path(names: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(path) = std::env::var("PATH") else { return out };
+    for dir in std::env::split_paths(&path) {
+        for name in names {
+            let p = dir.join(name);
+            if p.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Windows：Chrome 优先，Edge 兜底。
+#[cfg(windows)]
 fn browser_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let roots: Vec<PathBuf> = [
@@ -220,33 +350,101 @@ fn browser_candidates() -> Vec<PathBuf> {
     out.push(PathBuf::from("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"));
     out.push(PathBuf::from("C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe"));
     out.push(PathBuf::from("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"));
+    out.extend(from_path(&["chrome.exe", "msedge.exe"]));
+    out
+}
+
+/// macOS：/Applications 与 ~/Applications 下的 .app 包内可执行文件。
+#[cfg(target_os = "macos")]
+fn browser_candidates() -> Vec<PathBuf> {
+    let bundles = [
+        ("Google Chrome.app", "Google Chrome"),
+        ("Microsoft Edge.app", "Microsoft Edge"),
+        ("Chromium.app", "Chromium"),
+        ("Brave Browser.app", "Brave Browser"),
+    ];
+    let mut roots = vec![PathBuf::from("/Applications")];
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        for (app, bin) in bundles {
+            out.push(root.join(app).join("Contents").join("MacOS").join(bin));
+        }
+    }
+    out.extend(from_path(&["google-chrome", "chromium", "microsoft-edge"]));
+    out
+}
+
+/// Linux：包管理器 / snap / flatpak / AppImage 布局都覆盖。
+#[cfg(all(unix, not(target_os = "macos")))]
+fn browser_candidates() -> Vec<PathBuf> {
+    let mut out = from_path(&[
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "brave-browser",
+    ]);
+    for p in [
+        "/opt/google/chrome/chrome",
+        "/opt/microsoft/msedge/msedge",
+        "/snap/bin/chromium",
+        "/snap/bin/google-chrome",
+        "/var/lib/flatpak/exports/bin/com.google.Chrome",
+        "/var/lib/flatpak/exports/bin/org.chromium.Chromium",
+    ] {
+        out.push(PathBuf::from(p));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home = PathBuf::from(home);
+        out.push(home.join(".local/share/flatpak/exports/bin/com.google.Chrome"));
+        out.push(home.join(".local/share/flatpak/exports/bin/org.chromium.Chromium"));
+    }
     out
 }
 
 pub fn find_browser() -> Option<PathBuf> {
+    if let Some(p) = env_browser() {
+        return Some(p);
+    }
     browser_candidates().into_iter().find(|p| p.is_file())
 }
+
+const NO_BROWSER_MSG: &str = "未找到 Chromium 内核浏览器（Chrome / Edge / Chromium）。\
+可安装其一，或用环境变量 WHALE_DOUBAO_CHROME 指定浏览器可执行文件，或改用手动粘贴 Cookie。";
 
 /// 启动一个独立的 Chrome/Edge 窗口打开豆包登录页，并开启 CDP。
 ///
 /// 使用独立 user-data-dir：不与用户日常浏览器抢锁，也不复用它的登录态。
 pub fn start_qr_login() -> Result<QrLogin, String> {
-    let browser = find_browser().ok_or_else(|| "未找到 Chrome 或 Edge，请先安装其一，或改用手动粘贴 Cookie".to_string())?;
+    let browser = find_browser().ok_or_else(|| NO_BROWSER_MSG.to_string())?;
     let profile = crate::config::doubao_dir().join("browser-profile");
     let _ = fs::create_dir_all(&profile);
     // DevToolsActivePort 是每次启动重写的，先删掉避免读到上次的端口
     let port_file = profile.join("DevToolsActivePort");
     let _ = fs::remove_file(&port_file);
 
-    let mut child = std::process::Command::new(&browser)
-        .arg("--remote-debugging-port=0")
+    let mut cmd = std::process::Command::new(&browser);
+    cmd.arg("--remote-debugging-port=0")
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
-        .arg("--disable-popup-blocking")
-        .arg("https://www.doubao.com/chat/")
-        .spawn()
-        .map_err(|e| format!("启动浏览器失败: {}", e))?;
+        .arg("--disable-popup-blocking");
+    // 容器 / 无桌面环境常见的两个坑：/dev/shm 太小与以 root 运行时沙箱拒绝启动
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        cmd.arg("--disable-dev-shm-usage");
+        if std::env::var("USER").map(|u| u == "root").unwrap_or(false) {
+            cmd.arg("--no-sandbox");
+        }
+    }
+    cmd.arg("https://www.doubao.com/chat/");
+
+    let mut child = cmd.spawn().map_err(|e| format!("启动浏览器失败: {}", e))?;
 
     // 等 DevToolsActivePort 出现，最多 20 秒
     let mut port: Option<u16> = None;

@@ -1,7 +1,8 @@
 name: Build Check
 
 # 每次推送 main / PR 时只做编译验证，不创建 Release。
-# 目的：本地可能没有 MSVC 构建工具链，用它兜住编译错误。
+# 目的：本地可能没有 MSVC 构建工具链，用它兜住编译错误；
+# 三平台都要编过，才能保证豆包通道的凭据/浏览器分支没有平台专属错误。
 
 on:
   push:
@@ -13,9 +14,13 @@ permissions:
   contents: read
 
 jobs:
-  check-windows:
-    name: 编译验证（Windows）
-    runs-on: windows-latest
+  check:
+    name: 编译验证（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Setup Rust
@@ -31,8 +36,7 @@ jobs:
       - name: cargo build
         run: cargo build --release
       - name: Verify binary
-        shell: pwsh
+        shell: bash
         run: |
-          $exe = "target/release/whale-model-hub.exe"
-          if (-not (Test-Path $exe)) { throw "binary not produced" }
-          Get-Item $exe | Select-Object FullName, Length
+          ls -l target/release/whale-model-hub* || true
+          test -f target/release/whale-model-hub.exe -o -f target/release/whale-model-hub

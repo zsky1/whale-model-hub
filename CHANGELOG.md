@@ -6,6 +6,34 @@
 
 ---
 
+## [1.1.0] - 2026-12-14
+
+接入豆包通道，形成「一个入口、两套账号池」，并把豆包能力扩展到 Windows / macOS / Linux 全平台。参考 [dsh-connect-doubao-plus](https://github.com/Chsw-CC/dsh-connect-doubao-plus) 的跨平台实现。
+
+### 新增（Features）
+
+- **豆包通道**：豆包账号池与 WorkBuddy 账号池完全独立，登录、冷却、额度、换号互不影响；对外仍是同一套 Base URL 与同一套 API 密钥
+- **豆包模型路由**：豆包模型以 `doubao/<key>` 出现在 `/v1/models`（如 `doubao/5`），按前缀自动选择账号池，不会跨池换号；输出统一转成标准 OpenAI SSE，Chat / Anthropic / Responses 三种协议均可直接调用
+- **豆包扫码登录**：独立 `browser-profile` 拉起 Chromium 内核浏览器，通过 CDP `Storage.getCookies` 一次取回全部 Cookie；也支持手动粘贴 Cookie（适合无桌面服务器）
+- **豆包额度看板**：解析套餐积分、赠送额度、重置时间等额度窗口，管理页展示并可手动刷新
+- **豆包模型目录**：静态目录 + 远程 `brief_list` 发现，结果缓存到 `data/doubao/catalog.json`
+- **双池管理页**：账号池改为 WorkBuddy / 豆包两个子页签，总览增加豆包通道卡片
+
+### 跨平台（Cross-platform）
+
+- **凭据密封全平台可用**：Windows 继续使用 DPAPI（当前用户作用域）；macOS / Linux 改用 AES-256-GCM，密钥落 `data/doubao/credentials.key` 并强制 `0600`，与密文分离存放
+- **浏览器探测覆盖三平台**：macOS 查 `/Applications` 与 `~/Applications` 下的 Chrome / Edge / Chromium / Brave；Linux 查 `PATH`、`/opt`、`/snap/bin` 与 Flatpak 导出目录；任意平台可用 `WHALE_DOUBAO_CHROME` 指定可执行文件
+- **Linux 容器适配**：自动追加 `--disable-dev-shm-usage`，以 root 运行时追加 `--no-sandbox`
+- **CI 覆盖三平台**：编译验证从仅 Windows 扩展为 Windows / Ubuntu / macOS 矩阵，避免平台专属分支漏编
+
+### 修复（Fixes）
+
+- 修复豆包私有流帧切分在 `\r\n\r\n` 与 `\n\n` 混用时取错边界的问题
+- 修复 CDP 连接传参类型导致的编译失败
+- 修复 `json!` 深层嵌套触发递归上限的问题
+
+---
+
 ## [1.0.0] - 2026-12-14
 
 首个正式版本。从零构建的独立通用大模型 API 中转网关，单可执行文件、免安装、数据本地保存。

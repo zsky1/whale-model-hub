@@ -61,6 +61,8 @@ Whale Model Hub 把这些差异全部收拢：
 |---|---|
 | **三协议统一** | 同一套服务同时提供 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses 端点；图片、工具调用、流式输出全部支持 |
 | **多账号池** | 集中管理多个上游账号，自动检测余额与限流状态，失败自动换号重试；支持手动把账号加入/移出池 |
+| **双通道（WorkBuddy + 豆包）** | 两套账号池完全独立、互不影响，对外仍是同一个 Base URL 和同一套密钥；豆包模型带 `doubao/` 前缀路由 |
+| **跨平台凭据保护** | 豆包会话只密封在本机：Windows 用 DPAPI，macOS / Linux 用 AES-256-GCM + 0600 密钥文件，换机器解不开 |
 | **真实数据** | 余额、调用量、Token 消耗、模型列表均为上游实时数据；按密钥、按模型、逐条明细统计，时间倒序、分页展示 |
 | **扫码 / 导入** | 管理页扫码登录自动入池；支持一键导入 WorkBuddy 导出的账号 JSON（自动去重、兼容多种格式） |
 | **每日自动化** | 内置签到、领福利、点亮、兑换等自动化任务，可定时执行 |
@@ -108,6 +110,11 @@ Whale Model Hub 把这些差异全部收拢：
 
 在管理页「账号池」里扫码登录，或导入已有的账号 JSON 文件。系统会自动检测账号状态与余额。
 
+「账号池」下有两个互相独立的子池：
+
+- **WorkBuddy**：扫码 / 导入 WorkBuddy 导出的账号 JSON。
+- **豆包**：扫码登录（起一个独立 Chromium 窗口，扫码后自动抓取 Cookie），或手动粘贴 Cookie。见[豆包通道](#豆包通道双账号池)。
+
 ### 3. 创建 API 密钥
 
 在「API 密钥」页创建一个密钥，复制出来给客户端用。
@@ -127,6 +134,53 @@ Whale Model Hub 把这些差异全部收拢：
 
 ---
 
+## 豆包通道（双账号池）
+
+参考 [dsh-connect-doubao-plus](https://github.com/Chsw-CC/dsh-connect-doubao-plus) 的实现思路，把豆包账号也接进同一个网关。核心原则是**对外一个入口，对内两套池**：
+
+```
+                 ┌─ 模型名不带 doubao/ ─▶ WorkBuddy 账号池 ─▶ upstream /v2/chat/completions（标准 SSE）
+客户端 ─▶ 18900 ─┤
+                 └─ 模型名带 doubao/  ─▶ 豆包账号池      ─▶ /chat/completion（三行块私有流）
+```
+
+- 两个池的登录、冷却、额度、换号**互不影响**；豆包请求永远不会去动 WorkBuddy 的账号。
+- 豆包模型在 `/v1/models` 里以 `doubao/<key>` 出现（如 `doubao/5`），不会和现有模型撞名。
+- 对外输出统一转换成标准 OpenAI SSE，所以 Chat / Anthropic / Responses 三种协议都能直接用。
+
+### 登录方式
+
+1. **扫码登录**（推荐）：管理页点「扫码登录」，程序用独立的 `browser-profile` 拉起 Chrome / Edge / Chromium 打开豆包，扫码或手机号验证完成后，通过 CDP 一次取回全部 Cookie 并密封落盘。
+2. **手动粘贴 Cookie**：从浏览器开发者工具复制 `Cookie` 头粘进来，适合服务器或没有图形界面的环境。
+
+浏览器探测覆盖：
+
+| 平台 | 查找范围 |
+|---|---|
+| Windows | `%LOCALAPPDATA%` / `Program Files` 下的 Chrome、Edge，以及 `PATH` |
+| macOS | `/Applications`、`~/Applications` 下的 Chrome / Edge / Chromium / Brave `.app` |
+| Linux | `PATH`（`google-chrome`、`chromium`、`microsoft-edge`…）、`/opt`、`/snap/bin`、Flatpak 导出目录 |
+
+任意平台都可以用环境变量 `WHALE_DOUBAO_CHROME=/path/to/chrome` 直接指定浏览器可执行文件。
+
+### 凭据保护
+
+| 平台 | 方式 | 密钥位置 |
+|---|---|---|
+| Windows | DPAPI（当前用户作用域） | 由系统托管 |
+| macOS / Linux | AES-256-GCM | `data/doubao/credentials.key`（`0600`） |
+
+会话密文在 `data/doubao/sessions/*.bin`，密钥与密文分离存放，拷到别的机器或别的账户都解不开 —— 换机后重新扫码即可。
+
+### 能力边界
+
+- 豆包没有公开 API，本通道逆向其客户端协议；上游改动可能让它失效，需要在管理页重新登录或等待适配。
+- 首版只接**普通对话模型**：不实现「工作任务」模式的本地工具回传，也不做 Seedream 生图。
+- 触发风控（`710022004`）需要人工在登录窗口完成滑块，账号会进入冷却，不会自动绕过。
+- Linux 服务器没有桌面环境时无法弹浏览器，请用「手动粘贴 Cookie」。
+
+---
+
 ## 管理页功能
 
 管理页（`18901`）分为以下面板：
@@ -134,7 +188,7 @@ Whale Model Hub 把这些差异全部收拢：
 | 面板 | 功能 |
 |---|---|
 | **总览** | 服务状态、账号与调用概况、快速上手指引 |
-| **账号池** | 扫码登录、导入/导出、余额刷新、状态检测、手动加入/移出池、删除账号 |
+| **账号池** | 分 WorkBuddy / 豆包两个独立子池：扫码登录、导入/导出、余额刷新、状态检测、手动加入/移出池、删除账号 |
 | **模型池** | 查看/刷新可用模型，配置模型选项 |
 | **API 密钥** | 创建、编辑、删除密钥；受保护密钥标识 |
 | **用量信息** | 调用总量、Token 统计、成功率；逐条明细（时间、账号、Token 量），时间倒序、每页 50 条；按密钥筛选 |
@@ -156,6 +210,12 @@ data/
 ├── account-states.json     账号状态（限流/冷却/余额等）
 ├── usage.jsonl             逐条调用记录
 ├── credentials/            自持账号凭据
+├── doubao/                 豆包通道（与上方完全独立）
+│   ├── accounts.json       豆包账号
+│   ├── states.json         豆包冷却 / 额度状态
+│   ├── catalog.json        豆包模型目录缓存
+│   ├── credentials.key     macOS / Linux 的 AES 密钥（0600）
+│   └── sessions/           豆包会话密文
 └── whale.log               运行日志
 ```
 

@@ -196,7 +196,7 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
         <button class="ghost" onclick="refreshDoubaoQuota(this)">刷新额度</button>
         <button class="ghost" onclick="loadDoubaoModels(this)">刷新模型目录</button>
       </div>
-      <p class="hint">豆包与 WorkBuddy 的账号池完全独立：这里的登录、冷却、额度都不影响上方 WorkBuddy 账号。豆包通道依赖 Windows 凭据保护，暂仅支持 Windows。</p>
+      <p class="hint">豆包与 WorkBuddy 的账号池完全独立：这里的登录、冷却、额度都不影响上方 WorkBuddy 账号。会话只密封在本机——Windows 用 DPAPI，macOS / Linux 用 AES-256-GCM，换机器解不开，需重新登录。</p>
       <div class="table-scroll"><table>
         <thead><tr><th>账号</th><th>状态</th><th>套餐</th><th>套餐积分</th><th>赠送额度</th><th>重置 / 到期</th><th>最近检查</th><th>操作</th></tr></thead>
         <tbody id="doubaoBody"></tbody>
@@ -364,7 +364,7 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
     <h2>豆包扫码登录</h2>
     <div class="sub" id="doubaoLoginSub">正在启动浏览器…</div>
     <div class="status"><span class="spin"></span><span id="doubaoLoginStatus">请在弹出的浏览器里完成扫码或手机号验证</span></div>
-    <p class="hint">登录成功后窗口会自动关闭，会话用 Windows 凭据保护加密保存。若未弹出浏览器，请确认已安装 Chrome 或 Edge，或改用手动粘贴 Cookie。</p>
+    <p class="hint">登录成功后窗口会自动关闭，会话用本机凭据保护加密保存（Windows DPAPI / macOS·Linux AES-256-GCM）。若未弹出浏览器，请确认已安装 Chrome / Edge / Chromium（或用 WHALE_DOUBAO_CHROME 指定路径），也可改用手动粘贴 Cookie。</p>
     <div class="actions">
       <button class="ghost" onclick="cancelDoubaoLogin()">取消</button>
     </div>
@@ -410,7 +410,7 @@ async function loadOverview(){
     let extra=[];
     try{
       const ds=await api('/admin/doubao/status');
-      extra=[['豆包账号',(ds.loggedIn||0)+' / '+(ds.accounts||0)],['豆包通道',ds.supported?(ds.enabled?'已启用':'已关闭'):'仅 Windows']];
+      extra=[['豆包账号',(ds.loggedIn||0)+' / '+(ds.accounts||0)],['豆包通道',ds.enabled?'已启用':'已关闭']];
       $('#doubaoDot').textContent=ds.loggedIn||0;
     }catch(e){}
     $('#statGrid').innerHTML=[
@@ -450,7 +450,7 @@ async function loadDoubaoStatus(){
   try{
     const st=await api('/admin/doubao/status');
     $('#doubaoDot').textContent=st.loggedIn||0;
-    $('#doubaoState').textContent=st.supported?(st.enabled?'已启用':'已关闭'):'仅 Windows 可用';
+    $('#doubaoState').textContent=st.enabled?'已启用':'已关闭';
     return st;
   }catch(e){ $('#doubaoState').textContent='读取失败'; return null }
 }
@@ -483,7 +483,7 @@ function renderDoubao(list){
 async function loadDoubao(){
   const st=await loadDoubaoStatus();
   if(st&&st.supported===false){
-    $('#doubaoBody').innerHTML='<tr><td colspan="8" class="muted">豆包通道仅支持 Windows，本机不可用</td></tr>';
+    $('#doubaoBody').innerHTML='<tr><td colspan="8" class="muted">豆包通道当前不可用，请在「诊断」里查看原因</td></tr>';
     return;
   }
   try{
