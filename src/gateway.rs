@@ -1177,6 +1177,63 @@ mod admin {
             let _ = fs::write(config::usage_path(), "");
             return write_json(stream, 200, &serde_json::json!({"ok":true}));
         }
+        // 按密钥 -> 模型聚合：每个密钥用了哪些模型、最近时间、token 量、消耗的账号
+        if path == "/admin/usage/by-key" && req.method == "GET" {
+            use std::collections::{BTreeMap, BTreeSet};
+            let events = store::load_usage();
+            #[derive(Default)]
+            struct Agg {
+                requests: u64, tokens_in: u64, tokens_out: u64, last_at: u64,
+                errors: u64, accounts: BTreeSet<String>,
+            }
+            // key_key -> (key_name, model -> Agg)
+            let mut by_key: BTreeMap<String, (String, BTreeMap<String, Agg>)> = BTreeMap::new();
+            for e in &events {
+                let kid = if e.key_id.is_empty() { "(internal)".to_string() } else { e.key_id.clone() };
+                let kentry = by_key.entry(kid).or_insert_with(|| (e.key_name.clone(), BTreeMap::new()));
+                if e.key_name.len() > kentry.0.len() { kentry.0 = e.key_name.clone(); }
+                let a = kentry.1.entry(e.model.clone()).or_default();
+                a.requests += 1;
+                a.tokens_in += e.tokens_in;
+                a.tokens_out += e.tokens_out;
+                if e.at > a.last_at { a.last_at = e.at; }
+                if !e.success { a.errors += 1; }
+                if !e.account.is_empty() { a.accounts.insert(e.account.clone()); }
+            }
+            let mut groups: Vec<serde_json::Value> = Vec::new();
+            for (kid, (kname, models)) in by_key {
+                let mut model_list: Vec<serde_json::Value> = Vec::new();
+                let mut k_req = 0u64; let mut k_in = 0u64; let mut k_out = 0u64; let mut k_last = 0u64;
+                for (model, a) in models {
+                    k_req += a.requests; k_in += a.tokens_in; k_out += a.tokens_out;
+                    if a.last_at > k_last { k_last = a.last_at; }
+                    let accounts: Vec<String> = a.accounts.into_iter().collect();
+                    model_list.push(serde_json::json!({
+                        "model": model,
+                        "requests": a.requests,
+                        "tokensIn": a.tokens_in,
+                        "tokensOut": a.tokens_out,
+                        "tokens": a.tokens_in + a.tokens_out,
+                        "lastAt": a.last_at,
+                        "errors": a.errors,
+                        "accounts": accounts,
+                    }));
+                }
+                model_list.sort_by(|a, b| b["lastAt"].as_u64().unwrap_or(0).cmp(&a["lastAt"].as_u64().unwrap_or(0)));
+                groups.push(serde_json::json!({
+                    "keyId": kid,
+                    "keyName": kname,
+                    "requests": k_req,
+                    "tokensIn": k_in,
+                    "tokensOut": k_out,
+                    "tokens": k_in + k_out,
+                    "lastAt": k_last,
+                    "models": model_list,
+                }));
+            }
+            groups.sort_by(|a, b| b["lastAt"].as_u64().unwrap_or(0).cmp(&a["lastAt"].as_u64().unwrap_or(0)));
+            return write_json(stream, 200, &serde_json::json!({"groups":groups}));
+        }
 
         // 设置
         if path == "/admin/settings" && req.method == "GET" {
