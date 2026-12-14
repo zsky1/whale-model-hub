@@ -1175,7 +1175,9 @@ mod admin {
         if path == "/admin/usage" && req.method == "GET" {
             let events = store::load_usage();
             let total = events.len();
-            let recent: Vec<&UsageEvent> = events.iter().rev().take(200).collect();
+            // 按时间倒序返回全部记录，由前端分页（每页 50 条）。
+            // 不再在后端截断 200 条，避免历史记录丢失导致分页不完整。
+            let recent: Vec<&UsageEvent> = events.iter().rev().collect();
             let by_key = summarize(&events, |e| e.key_name.clone());
             let by_model = summarize(&events, |e| e.model.clone());
             let successes = events.iter().filter(|e| e.success).count();

@@ -28,6 +28,12 @@ main{padding:20px 24px 60px;max-width:1400px;margin:0 auto}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line)}
 th{color:var(--muted);font-weight:500;background:var(--panel2);position:sticky;top:0}
+.pager{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:14px;flex-wrap:wrap}
+.pager .info{font-size:12px;color:var(--muted)}
+.pager button{padding:5px 11px;font-size:12px;border-radius:7px;cursor:pointer;background:var(--panel2);color:var(--ink);border:1px solid var(--line)}
+.pager button:hover:not(:disabled){border-color:var(--accent);color:var(--accent2)}
+.pager button:disabled{opacity:.4;cursor:not-allowed}
+.pager button.active{background:var(--accent);border-color:var(--accent);color:#fff}
 tr:hover td{background:rgba(77,141,255,.05)}
 .badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px}
 .badge.ok{background:rgba(46,230,168,.15);color:var(--ok)}
@@ -53,6 +59,12 @@ pre{background:#070b16;color:#a9c4ff;border:1px solid var(--line);border-radius:
 .modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px;width:min(560px,100%);box-shadow:0 20px 60px rgba(0,0,0,.5)}
 .modal h2{margin:0 0 6px;font-size:17px}
 .modal .sub{color:var(--muted);font-size:12px;margin-bottom:16px}
+.stat-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin:0 0 16px}
+.stat-row .s{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.stat-row .s .k{font-size:11px;color:var(--muted)}
+.stat-row .s .v{font-size:18px;font-weight:600;margin-top:4px;color:var(--accent2)}
+.modal table{max-height:46vh;overflow:auto;display:block}
+.modal table thead th{position:sticky;top:0;z-index:1}
 .modal .link{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:12px;word-break:break-all;color:var(--accent2);font-family:monospace;font-size:12px;line-height:1.6;margin:12px 0}
 .modal .status{display:flex;align-items:center;gap:8px;font-size:13px;margin:14px 0;color:var(--ink)}
 .modal .spin{width:15px;height:15px;border:2px solid var(--line);border-top-color:var(--accent2);border-radius:50%;display:inline-block;animation:spin .8s linear infinite}
@@ -196,8 +208,13 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
   <div class="card"><h2>按模型汇总</h2>
     <pre id="byModel">—</pre>
   </div>
-  <div class="card"><h2>调用记录 <button class="mini ghost" onclick="loadUsage()">刷新</button> <button class="mini ghost" onclick="clearUsage()">清空</button></h2>
+  <div class="card"><h2>调用记录 <span class="tag" id="usageCount">—</span> <button class="mini ghost" onclick="loadUsage()">刷新</button> <button class="mini ghost" onclick="clearUsage()">清空</button></h2>
     <table><thead><tr><th>时间</th><th>协议</th><th>模型</th><th>密钥</th><th>账号</th><th>Token</th><th>首字延迟</th><th>结果</th><th>切换过程</th></tr></thead><tbody id="usageBody"></tbody></table>
+    <div class="pager" id="usagePager">
+      <span class="info" id="usagePageInfo">—</span>
+      <button id="usagePrev" onclick="gotoUsagePage(_usagePage-1)">上一页</button>
+      <button id="usageNext" onclick="gotoUsagePage(_usagePage+1)">下一页</button>
+    </div>
   </div>
 </section>
 
@@ -246,7 +263,13 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
   <div class="modal" style="width:min(760px,100%)">
     <h2>密钥用量明细</h2>
     <div class="sub" id="kuSub">—</div>
-    <table><thead><tr><th>模型</th><th>请求</th><th>Token（入/出）</th><th>消耗账号</th><th>最近调用</th></tr></thead><tbody id="kuBody"></tbody></table>
+    <div class="stat-row" id="kuStats"></div>
+    <table><thead><tr><th>时间</th><th>模型</th><th>Token（入/出）</th><th>消耗账号</th><th>首字延迟</th><th>结果</th></tr></thead><tbody id="kuBody"></tbody></table>
+    <div class="pager" id="kuPager">
+      <span class="info" id="kuPageInfo">—</span>
+      <button id="kuPrev" onclick="gotoKuPage(_kuPage-1)">上一页</button>
+      <button id="kuNext" onclick="gotoKuPage(_kuPage+1)">下一页</button>
+    </div>
     <div class="actions"><button class="ghost" onclick="closeKeyUsage()">关闭</button></div>
   </div>
 </div>
@@ -638,20 +661,48 @@ async function loadKeys(){
           ${k.protected?'<button class="mini ghost" disabled title="受保护密钥不可删除">删除</button>':`<button class="mini ghost" onclick="delKey('${esc(k.id)}')">删除</button>`}</td></tr>`).join('')||'<tr><td colspan="8" class="muted">暂无密钥</td></tr>';
   }catch(e){toast('加载失败: '+e.message)}
 }
+let _kuRows=[], _kuPage=1;
+const fmtNum=n=>Number(n||0).toLocaleString();
+function renderKuPage(){
+  const total=_kuRows.length, size=50;
+  const pages=Math.max(1,Math.ceil(total/size));
+  if(_kuPage>pages)_kuPage=pages; if(_kuPage<1)_kuPage=1;
+  const start=(_kuPage-1)*size;
+  const rows=_kuRows.slice(start,start+size);
+  $('#kuBody').innerHTML=rows.map(u=>`<tr>
+    <td>${fmtTime(u.at)}</td>
+    <td class="mono">${esc(u.model)}</td>
+    <td>${fmtNum(u.tokens_in)} / ${fmtNum(u.tokens_out)}</td>
+    <td>${esc(u.account||'—')}</td>
+    <td>${u.first_byte_ms||0}ms</td>
+    <td><span class="badge ${u.success?'ok':'err'}">${u.success?'成功':'失败'}</span></td></tr>`).join('')||'<tr><td colspan="6" class="muted">该密钥暂无调用记录</td></tr>';
+  $('#kuPageInfo').textContent=total?`第 ${start+1}–${Math.min(start+size,total)} 条 / 共 ${total} 条 · 第 ${_kuPage}/${pages} 页`:'共 0 条';
+  $('#kuPrev').disabled=_kuPage<=1;
+  $('#kuNext').disabled=_kuPage>=pages;
+}
+function gotoKuPage(p){_kuPage=p;renderKuPage()}
 async function showKeyUsage(id){
   try{
     const k=_keysCache.find(x=>x.id===id)||{};
-    const d=await api('/admin/usage/by-key');
-    const g=(d.groups||[]).find(x=>x.keyId===id)||{models:[],requests:0,tokens:0};
-    const fmtNum=n=>Number(n||0).toLocaleString();
-    $('#kuSub').textContent=`${k.name||g.keyName||'—'} · ${k.fingerprint||''} · 共 ${fmtNum(g.requests)} 次 · ${fmtNum(g.tokens)} tokens`;
-    const badge=a=>`<span class="badge">${esc(a)}</span>`;
-    $('#kuBody').innerHTML=(g.models||[]).map(m=>`<tr>
-      <td class="mono">${esc(m.model)}</td>
-      <td>${fmtNum(m.requests)}</td>
-      <td>${fmtNum(m.tokensIn)} / ${fmtNum(m.tokensOut)}</td>
-      <td>${(m.accounts||[]).map(badge).join(' ')||'—'}</td>
-      <td>${fmtTime(m.lastAt)}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">该密钥暂无调用记录</td></tr>';
+    // 并行取聚合总量 + 逐条记录
+    const [byKey,usage]=await Promise.all([api('/admin/usage/by-key'),api('/admin/usage')]);
+    const g=(byKey.groups||[]).find(x=>x.keyId===id)||{models:[],requests:0,tokens:0};
+    $('#kuSub').textContent=`${k.name||g.keyName||'—'} · ${k.fingerprint||''}`;
+    // 顶部调用总量统计
+    const rows=usage.recent||[];
+    const mine=rows.filter(u=>(u.key_id||'')===id);
+    const tin=mine.reduce((s,u)=>s+(u.tokens_in||0),0);
+    const tout=mine.reduce((s,u)=>s+(u.tokens_out||0),0);
+    const ok=mine.filter(u=>u.success).length;
+    const rate=mine.length?(ok/mine.length*100).toFixed(1):'0.0';
+    $('#kuStats').innerHTML=[
+      ['调用总量',fmtNum(mine.length)],['总 Token',fmtNum(tin+tout)],
+      ['入 / 出',`${fmtNum(tin)} / ${fmtNum(tout)}`],['成功率',rate+'%'],
+    ].map(([kk,v])=>`<div class="s"><div class="k">${kk}</div><div class="v">${esc(v)}</div></div>`).join('');
+    // 逐条记录：时间倒序，分页
+    _kuRows=mine.slice().sort((a,b)=>(b.at||0)-(a.at||0));
+    _kuPage=1;
+    renderKuPage();
     $('#keyUsageModal').classList.add('show');
   }catch(e){toast('明细加载失败: '+e.message)}
 }
@@ -706,6 +757,26 @@ async function createKey(){
 async function toggleKey(id,enabled){await api('/admin/keys','PUT',{id,enabled});toast(enabled?'已启用':'已停用');loadKeys()}
 async function delKey(id){if(!confirm('确认删除该密钥？'))return;await api('/admin/keys?id='+encodeURIComponent(id),'DELETE');toast('已删除');loadKeys()}
 
+let _usageRows=[], _usagePage=1;
+const USAGE_PAGE_SIZE=50;
+function renderUsagePage(){
+  const total=_usageRows.length;
+  const pages=Math.max(1,Math.ceil(total/USAGE_PAGE_SIZE));
+  if(_usagePage>pages)_usagePage=pages;
+  if(_usagePage<1)_usagePage=1;
+  const start=(_usagePage-1)*USAGE_PAGE_SIZE;
+  const rows=_usageRows.slice(start,start+USAGE_PAGE_SIZE);
+  $('#usageBody').innerHTML=rows.map(u=>`<tr>
+    <td>${fmtTime(u.at)}</td><td>${esc(u.path)}</td><td class="mono">${esc(u.model)}</td>
+    <td>${esc(u.key_name||'—')}</td><td>${esc(u.account||'—')}</td>
+    <td>${(u.tokens_in||0)+(u.tokens_out||0)}</td><td>${u.first_byte_ms||0}ms</td>
+    <td><span class="badge ${u.success?'ok':'err'}">${u.success?'成功':'失败'}</span></td>
+    <td class="mono" style="max-width:340px">${esc((u.events||[]).join(' → '))}</td></tr>`).join('')||'<tr><td colspan="9" class="muted">暂无调用</td></tr>';
+  $('#usagePageInfo').textContent=total?`第 ${start+1}–${Math.min(start+USAGE_PAGE_SIZE,total)} 条 / 共 ${total} 条 · 第 ${_usagePage}/${pages} 页`:'共 0 条';
+  $('#usagePrev').disabled=_usagePage<=1;
+  $('#usageNext').disabled=_usagePage>=pages;
+}
+function gotoUsagePage(p){_usagePage=p;renderUsagePage()}
 async function loadUsage(){
   try{
     const d=await api('/admin/usage');
@@ -714,12 +785,10 @@ async function loadUsage(){
       ['平均首字延迟',d.avgFirstByteMs+' ms'],
     ].map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join('');
     $('#byModel').textContent=JSON.stringify(d.byModel,null,2);
-    $('#usageBody').innerHTML=d.recent.map(u=>`<tr>
-      <td>${fmtTime(u.at)}</td><td>${esc(u.path)}</td><td class="mono">${esc(u.model)}</td>
-      <td>${esc(u.key_name||'—')}</td><td>${esc(u.account||'—')}</td>
-      <td>${(u.tokens_in||0)+(u.tokens_out||0)}</td><td>${u.first_byte_ms||0}ms</td>
-      <td><span class="badge ${u.success?'ok':'err'}">${u.success?'成功':'失败'}</span></td>
-      <td class="mono" style="max-width:340px">${esc((u.events||[]).join(' → '))}</td></tr>`).join('')||'<tr><td colspan="9" class="muted">暂无调用</td></tr>';
+    // 后端已按时间倒序返回全部记录，这里再按 at 兜底倒序，确保最新在最前
+    _usageRows=(d.recent||[]).slice().sort((a,b)=>(b.at||0)-(a.at||0));
+    _usagePage=1;
+    renderUsagePage();
     loadKeyUsage();
   }catch(e){toast('加载失败: '+e.message)}
 }
