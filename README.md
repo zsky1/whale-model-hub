@@ -150,19 +150,15 @@ cargo build --release
 
 产物为单个 `whale-model-hub.exe`（便携版，把它和 `data/` 放一起即可用）。
 
-**安装包（`.exe` 安装器）**：由 GitHub Actions 的 `build-windows` 工作流自动构建：
-在仓库 **Actions** 页面手动触发，或推送 `v*` 标签时自动构建，下载 Artifacts 里的
-`whale-model-hub-setup-1.0.0.exe`。安装器会把程序和空的 `data/` 模板装到
-`%LOCALAPPDATA%\WhaleModelHub`，创建桌面/开始菜单快捷方式，免管理员权限。
-本地生成安装包需安装 NSIS，然后运行：
+**安装包（`.exe` 安装器）**：由统一发布工作流自动构建并上传到 GitHub Release（见下方「版本发布流程」）。安装器会把程序和空的 `data/` 模板装到 `%LOCALAPPDATA%\WhaleModelHub`，创建桌面/开始菜单快捷方式，免管理员权限。本地生成安装包需安装 NSIS，然后运行：
 
 ```bash
 python scripts/png_to_ico.py scripts/logo.png scripts/logo.ico 256
 copy target\release\whale-model-hub.exe scripts\
-makensis scripts\installer.nsi
+makensis /DAPP_VERSION=<版本号> scripts\installer.nsi
 ```
 
-生成的安装包在项目根目录。卸载时默认保留 `data/`（账号数据不会误删）。
+版本号从 `Cargo.toml` 读取，构建脚本会自动传给安装器（本地不传则用脚本内默认值）。生成的安装包在项目根目录。卸载时默认保留 `data/`（账号数据不会误删）。
 
 ### macOS / Linux
 
@@ -172,7 +168,7 @@ makensis scripts\installer.nsi
 cargo build --release
 ```
 
-macOS 的 Universal `.app` / `.dmg` 由 GitHub Actions 自动构建：在仓库 **Actions** 页面手动触发 `build-macos` 工作流，或在推送 `v*` 标签时自动构建，产物在对应运行的 Artifacts 中下载，无需本地有 Mac。
+macOS 的 Universal `.app` / `.dmg` 由统一发布工作流自动构建并上传到 GitHub Release，无需本地有 Mac。
 
 ### 项目结构
 
@@ -190,6 +186,53 @@ src/
 ├── webui.html       管理页（单文件前端）
 └── logo_data.rs     内嵌图标资源
 ```
+
+---
+
+## 版本发布流程
+
+项目采用语义化版本（`x.y.z`）与 Git tag 做版本管理，每个版本都会生成一个 GitHub Release，附带**安装包**和**变更说明**。
+
+### 版本号的唯一来源
+
+版本号只在 **`Cargo.toml` 的 `[package].version`** 维护一处，程序内显示的版本（`env!("CARGO_PKG_VERSION")`）、安装包文件名、Release 标题都从这里派生。`scripts/version.py` 提供辅助命令：
+
+```bash
+python scripts/version.py get           # 查看当前版本，如 1.0.0
+python scripts/version.py tag           # 输出 tag 名，如 v1.0.0
+python scripts/version.py notes 1.0.0   # 输出该版本在 CHANGELOG 中的说明
+```
+
+### 每次发版的步骤
+
+1. **改版本**：修改 `Cargo.toml` 的 `version`（如 `1.0.0` → `1.1.0`）。
+2. **写变更**：在 `CHANGELOG.md` 顶部按格式补充该版本的「新增 / 修复 / 变更」内容。
+3. **提交**：`git add . && git commit -m "chore: release v1.1.0"`。
+4. **打 tag 并推送**：
+
+   ```bash
+   git tag v1.1.0
+   git push origin main
+   git push origin v1.1.0
+   ```
+
+5. **自动发布**：推送 tag 会触发 `.github/workflows/release.yml`，它会：
+   - 校验 tag 版本与 `Cargo.toml` **完全一致**（不一致直接失败，防止版本错乱）；
+   - 并行构建 Windows 安装包（NSIS）与 macOS Universal 包（`.dmg` + `.app.zip`）；
+   - 在 [GitHub Releases](https://github.com/zsky1/whale-model-hub/releases) 创建对应版本的 Release，正文自动取自 `CHANGELOG.md`，并上传所有安装包。
+
+也可以不带 tag 直接在 **Actions** 页面手动触发 `Release` 工作流（可指定版本号），适合临时构建测试。
+
+### 下载历史版本
+
+所有版本的安装包与更新说明都在 [Releases 页面](https://github.com/zsky1/whale-model-hub/releases)。每个 Release 包含：
+
+- `whale-model-hub-setup-<版本>.exe` — Windows 安装器
+- `WhaleModelHub-<版本>-macos-universal.dmg` — macOS 拖拽安装
+- `WhaleModelHub-<版本>-macos-universal.app.zip` — macOS 应用包
+- 该版本的完整变更说明（来自 CHANGELOG）
+
+> 数据目录已锚定 exe 同级 `data/`，升级安装不会丢失账号数据。
 
 ---
 

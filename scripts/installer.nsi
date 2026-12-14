@@ -6,7 +6,10 @@ Unicode true
 
 !define APP_NAME "Whale Model Hub"
 !define APP_EXE "whale-model-hub.exe"
+; 版本号由构建流程通过 /DAPP_VERSION=x.y.z 传入；未传入时用默认值
+!ifndef APP_VERSION
 !define APP_VERSION "1.0.0"
+!endif
 !define APP_PUBLISHER "Whale"
 !define APP_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WhaleModelHub"
 

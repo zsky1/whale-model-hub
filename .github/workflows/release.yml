@@ -1,0 +1,186 @@
+name: Release
+
+# 统一发布流程：打 v* tag（或手动触发）后——
+#   1) 校验 tag 版本与 Cargo.toml 一致
+#   2) 并行构建 Windows 安装包 + macOS Universal 包
+#   3) 汇总到一个 GitHub Release，正文自动取自 CHANGELOG.md 对应版本段落
+# 版本号唯一真相源：Cargo.toml 的 [package].version
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号 x.y.z（留空则用 Cargo.toml 当前版本）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: 校验版本并生成 Release 说明
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: 确定并校验版本号
+        id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            V="${GITHUB_REF#refs/tags/v}"
+          elif [ -n "${{ github.event.inputs.version }}" ]; then
+            V="${{ github.event.inputs.version }}"
+          else
+            V="$(python scripts/version.py get)"
+          fi
+          V="${V#v}"
+          python scripts/version.py check "$V"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+          echo "发布版本: v$V"
+      - name: 生成 Release 正文（取自 CHANGELOG）
+        shell: bash
+        run: |
+          {
+            echo "## Whale Model Hub ${{ steps.v.outputs.tag }}"
+            echo ""
+            python scripts/version.py notes "${{ steps.v.outputs.version }}"
+            echo ""
+            echo "---"
+            echo ""
+            echo "完整变更记录见 [CHANGELOG.md](https://github.com/zsky1/whale-model-hub/blob/main/CHANGELOG.md)。"
+          } > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: RELEASE_NOTES.md
+          if-no-files-found: error
+
+  build-windows:
+    name: 构建 Windows 安装包
+    needs: prepare
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build release exe
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Prepare installer assets
+        shell: pwsh
+        run: |
+          Copy-Item -Force target/x86_64-pc-windows-msvc/release/whale-model-hub.exe scripts/whale-model-hub.exe
+          python scripts/png_to_ico.py scripts/logo.png scripts/logo.ico 256
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $nsis)) { $nsis = "$env:ProgramFiles\NSIS\makensis.exe" }
+          if (-not (Test-Path $nsis)) { throw "NSIS not found" }
+          & $nsis "/DAPP_VERSION=$env:VERSION" /V2 scripts/installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+          Get-ChildItem -Filter "whale-model-hub-setup-*.exe" | ForEach-Object { Write-Host "Built: $($_.FullName)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: whale-model-hub-setup-*.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: 构建 macOS Universal 包
+    needs: prepare
+    runs-on: macos-14
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust toolchain (both targets)
+        run: |
+          rustup update stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build aarch64 (Apple Silicon)
+        run: cargo build --release --target aarch64-apple-darwin -j 2
+      - name: Build x86_64 (Intel)
+        run: cargo build --release --target x86_64-apple-darwin -j 2
+      - name: Create Universal binary + .app + .dmg
+        run: |
+          set -euo pipefail
+          lipo -create \
+            target/aarch64-apple-darwin/release/whale-model-hub \
+            target/x86_64-apple-darwin/release/whale-model-hub \
+            -output whale-model-hub-universal
+          lipo -info whale-model-hub-universal
+          mkdir -p AppIcon.iconset
+          for s in 16 32 64 128 256 512; do
+            sips -z $s $s scripts/logo.png --out AppIcon.iconset/icon_${s}x${s}.png >/dev/null
+          done
+          iconutil -c icns AppIcon.iconset -o AppIcon.icns
+          chmod +x scripts/package_macos_app.sh
+          ./scripts/package_macos_app.sh \
+            whale-model-hub-universal \
+            "WhaleModelHub.app" \
+            "$VERSION" \
+            AppIcon.icns
+          mkdir -p dmg-stage
+          cp -R "WhaleModelHub.app" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "Whale Model Hub" \
+            -srcfolder dmg-stage -ov -format UDZO \
+            "WhaleModelHub-${VERSION}-macos-universal.dmg"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "WhaleModelHub.app" \
+            "WhaleModelHub-${VERSION}-macos-universal.app.zip"
+          mkdir -p out/mac
+          cp "WhaleModelHub-${VERSION}-macos-universal.dmg" out/mac/
+          cp "WhaleModelHub-${VERSION}-macos-universal.app.zip" out/mac/
+          ls -lh out/mac/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: out/mac/*
+          if-no-files-found: error
+
+  release:
+    name: 发布 GitHub Release
+    needs: [prepare, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 列出待发布文件
+        run: ls -lh dist/
+      - name: 创建/更新 Release 并上传安装包
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Whale Model Hub ${{ needs.prepare.outputs.tag }}
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/whale-model-hub-setup-*.exe
+            dist/*.dmg
+            dist/*.app.zip
