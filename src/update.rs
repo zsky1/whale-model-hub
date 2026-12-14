@@ -468,6 +468,17 @@ fn install_windows(file: &Path, _version: &str) -> Result<(), String> {
         .ok_or_else(|| "无法确定安装目录".to_string())?
         .to_path_buf();
     let target = dir.join("whale-model-hub.exe");
+    let log_path = dir.join("whale-update.log");
+
+    // NSIS 的 /D= 不能加引号，路径里一旦有空格就会拆成两个参数。
+    // 默认安装目录（%LOCALAPPDATA%\WhaleModelHub）与常见便携目录都没有空格，
+    // 真遇到空格就明确拒绝，避免装到别处后重启了旧程序。
+    if dir.to_string_lossy().contains(' ') {
+        return Err(format!(
+            "安装目录包含空格（{}），无法静默覆盖安装；请手动运行安装包，或把程序移到无空格目录",
+            dir.display()
+        ));
+    }
 
     let mut args_line = String::new();
     for a in std::env::args().skip(1) {
@@ -476,21 +487,28 @@ fn install_windows(file: &Path, _version: &str) -> Result<(), String> {
         args_line.push_str("\" ");
     }
 
-    // /D= 必须是最后一个参数且不加引号（NSIS 规则），含空格也原样吃掉。
+    // 全程写日志到安装目录下的 whale-update.log：自动更新失败时用户可直接把文件发过来。
     let script = format!(
         "@echo off\r\n\
          setlocal\r\n\
+         set \"LOG={}\"\r\n\
+         echo [1] updater start>>\"%LOG%\" 2>&1\r\n\
          :wait\r\n\
          tasklist /FI \"IMAGENAME eq whale-model-hub.exe\" 2>nul | find /I \"whale-model-hub.exe\" >nul\r\n\
          if not errorlevel 1 (\r\n\
          \x20 ping -n 2 127.0.0.1 >nul\r\n\
          \x20 goto wait\r\n\
          )\r\n\
-         \"{}\" /S /D={}\r\n\
-         timeout /t 1 /nobreak >nul\r\n\
+         echo [2] old process gone>>\"%LOG%\" 2>&1\r\n\
+         \"{}\" /S /D={} 1>>\"%LOG%\" 2>&1\r\n\
+         echo [3] installer exit=%errorlevel%>>\"%LOG%\" 2>&1\r\n\
+         ping -n 2 127.0.0.1 >nul\r\n\
+         echo [4] relaunch>>\"%LOG%\" 2>&1\r\n\
          start \"\" \"{}\" {}\r\n\
+         echo [5] done>>\"%LOG%\" 2>&1\r\n\
          del /q \"{}\" 2>nul\r\n\
          del \"%~f0\"\r\n",
+        log_path.display(),
         file.display(),
         dir.display(),
         target.display(),

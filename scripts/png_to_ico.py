@@ -5,6 +5,12 @@
 import struct
 import sys
 
+# Windows 控制台默认可能是 cp1252，直接输出中文会抛 UnicodeEncodeError。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 
 def png_to_ico(src: str, dst: str, size: int = 256) -> None:
     with open(src, "rb") as f:

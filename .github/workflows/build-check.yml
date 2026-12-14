@@ -244,6 +244,16 @@ jobs:
             if ($keys -notmatch 'keepme') { throw 'api-keys.json 被覆盖（数据丢失）' }
             if (-not (Test-Path "$work\app\whale-model-hub.exe")) { throw '更新后程序文件缺失' }
             Write-Host 'E2E ok: 下载 → 静默安装 → 重启，数据未被清空'
+          } catch {
+            Write-Host "=== E2E FAILED: $($_.Exception.Message) ==="
+            Get-ChildItem -Recurse "$work" -ErrorAction SilentlyContinue |
+              Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
+            foreach ($f in @("$work\data\whale.log", "$work\app\whale-update.log")) {
+              if (Test-Path $f) { Write-Host "--- $f ---"; Get-Content $f -Tail 30 | Write-Host }
+            }
+            Get-Process -Name 'whale-model-hub' -ErrorAction SilentlyContinue |
+              Select-Object Id, StartTime | Format-Table | Out-String | Write-Host
+            throw
           } finally {
             Get-Process -Name 'whale-model-hub' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
