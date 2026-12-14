@@ -439,7 +439,12 @@ struct Delta { text: String, tool_calls: Vec<Value>, finish: Option<String>, usa
 fn parse_frame(data: &str) -> Option<Delta> {
     let j: Value = serde_json::from_str(data).ok()?;
     let choice = j.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first());
-    let text = choice.and_then(|c| c.get("delta")).and_then(|d| d.get("content")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let delta = choice.and_then(|c| c.get("delta"));
+    // 深度思考模型（如 hy4-flash-free）把输出放在 reasoning_content，content 恒为空。
+    // 非流式转换若只取 content 会得到空回答；这里在 content 为空时回退到 reasoning_content。
+    let content = delta.and_then(|d| d.get("content")).and_then(|x| x.as_str()).unwrap_or("");
+    let reasoning = delta.and_then(|d| d.get("reasoning_content")).and_then(|x| x.as_str()).unwrap_or("");
+    let text = if !content.is_empty() { content } else { reasoning }.to_string();
     let mut tool_calls = Vec::new();
     if let Some(tcs) = choice.and_then(|c| c.get("delta")).and_then(|d| d.get("tool_calls")).and_then(|t| t.as_array()) {
         for tc in tcs { tool_calls.push(tc.clone()); }
