@@ -1,0 +1,5 @@
+# Shell 脚本和 CI 配置必须用 LF 换行，否则在 macOS/Linux 上
+# shebang 行会变成 "#!/usr/bin/env bash\r"，导致 Exec format error。
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

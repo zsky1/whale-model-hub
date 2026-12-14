@@ -1,0 +1,112 @@
+name: Build macOS Universal App
+
+# 在 GitHub 托管的 macOS 机器上编译 Universal(aarch64+x86_64) 二进制并打包 .app / .dmg。
+# 触发方式：
+#   1) 手动：Actions 页面点 "Run workflow"（可填自定义版本号）
+#   2) 推送 v* tag：git tag v1.0.0 && git push origin v1.0.0
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 1.0.0），留空则用 1.0.0-run<编号>'
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14   # Apple Silicon runner；可交叉编译 x86_64，两个架构都能产出
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain (both targets)
+        run: |
+          rustup update stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+          cargo --version
+
+      - name: Determine version
+        id: ver
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              V="${GITHUB_REF#refs/tags/v}"
+            else
+              V="1.0.0-run${{ github.run_number }}"
+            fi
+          fi
+          echo "value=$V" >> "$GITHUB_OUTPUT"
+          echo "version=$V"
+
+      - name: Build aarch64 (Apple Silicon)
+        run: cargo build --release --target aarch64-apple-darwin -j 2
+
+      - name: Build x86_64 (Intel)
+        run: cargo build --release --target x86_64-apple-darwin -j 2
+
+      - name: Create Universal binary + .app + .dmg
+        env:
+          VERSION: ${{ steps.ver.outputs.value }}
+        run: |
+          set -euo pipefail
+          # 1) lipo 合成 Universal 二进制（同时支持 M 系列与 Intel）
+          lipo -create \
+            target/aarch64-apple-darwin/release/whale-model-hub \
+            target/x86_64-apple-darwin/release/whale-model-hub \
+            -output whale-model-hub-universal
+          lipo -info whale-model-hub-universal
+
+          # 2) 用内嵌 logo 生成 macOS .icns（sips + iconutil，均为系统自带）
+          mkdir -p AppIcon.iconset
+          for s in 16 32 64 128 256 512; do
+            sips -z $s $s scripts/logo.png --out AppIcon.iconset/icon_${s}x${s}.png >/dev/null
+          done
+          iconutil -c icns AppIcon.iconset -o AppIcon.icns
+
+          # 3) 打包 .app
+          chmod +x scripts/package_macos_app.sh
+          ./scripts/package_macos_app.sh \
+            whale-model-hub-universal \
+            "WhaleModelHub.app" \
+            "$VERSION" \
+            AppIcon.icns
+
+          # 4) 制作 .dmg（拖拽安装）
+          mkdir -p dmg-stage
+          cp -R "WhaleModelHub.app" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "Whale Model Hub" \
+            -srcfolder dmg-stage -ov -format UDZO \
+            "WhaleModelHub-${VERSION}-macos-universal.dmg"
+
+          # 5) 汇总产物
+          mkdir -p out/mac
+          cp -R "WhaleModelHub.app" out/mac/
+          cp "WhaleModelHub-${VERSION}-macos-universal.dmg" out/mac/
+          cp whale-model-hub-universal out/mac/whale-model-hub-universal
+          ls -lh out/mac/
+
+      - name: Upload artifacts (.app / .dmg / universal binary)
+        uses: actions/upload-artifact@v4
+        with:
+          name: whale-model-hub-macos-universal
+          path: out/mac/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tag 触发时)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/mac/*
+          generate_release_notes: true

@@ -90,10 +90,19 @@ fn stop_old_instance() {
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("whale-model-hub"))
                 .unwrap_or(false)
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         let is_whale = std::fs::read_to_string(format!("/proc/{}/cmdline", pid))
             .map(|s| s.to_lowercase().contains("whale"))
             .unwrap_or(false);
+        #[cfg(target_os = "macos")]
+        let is_whale = {
+            use std::process::Command;
+            Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("whale-model-hub"))
+                .unwrap_or(false)
+        };
         if !is_whale { continue; }
 
         logging::info("main", &format!("stopping old instance pid={}", pid));
