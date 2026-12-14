@@ -90,11 +90,25 @@ jobs:
         run: |
           Copy-Item -Force target/x86_64-pc-windows-msvc/release/whale-model-hub.exe scripts/whale-model-hub.exe
           python scripts/png_to_ico.py scripts/logo.png scripts/logo.ico 256
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          # GitHub windows-latest 运行器不预装 NSIS，需显式安装
+          choco install nsis -y --no-progress
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "$env:ProgramFiles\NSIS\makensis.exe",
+            "$env:ChocolateyInstall\lib\nsis\tools\makensis.exe"
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) { throw "NSIS not found after install" }
+          Write-Host "NSIS: $found"
       - name: Build NSIS installer
         shell: pwsh
         run: |
           $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
           if (-not (Test-Path $nsis)) { $nsis = "$env:ProgramFiles\NSIS\makensis.exe" }
+          if (-not (Test-Path $nsis)) { $nsis = "$env:ChocolateyInstall\lib\nsis\tools\makensis.exe" }
           if (-not (Test-Path $nsis)) { throw "NSIS not found" }
           & $nsis "/DAPP_VERSION=$env:VERSION" /V2 scripts/installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
