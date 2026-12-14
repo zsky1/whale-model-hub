@@ -116,9 +116,10 @@ Whale Model Hub 把这些差异全部收拢：
 
 ## 数据存储
 
-所有数据都放在**数据目录**（默认程序旁的 `data/`，可用 `WHALE_DATA_DIR` 指定）：
+所有数据都放在**数据目录**，默认就是 **exe 同级的 `data/`**，可用 `WHALE_DATA_DIR` 覆盖：
 
 ```
+whale-model-hub.exe
 data/
 ├── settings.json           设置
 ├── api-keys.json           API 密钥（含指纹，不存明文）
@@ -129,6 +130,11 @@ data/
 ```
 
 数据不上传，全部本地保存。
+
+> **数据持久化说明**：数据目录以 **exe 所在目录为锚点**，与启动时的当前工作目录无关。
+> 无论双击 exe、用快捷方式、还是从别的目录拉起，读写的都是同一个 `data/`。
+> 换电脑时把 `whale-model-hub.exe` 和它旁边的 `data/` 文件夹一起复制过去，账号、密钥、用量全部保留。
+> 可在管理页「诊断」面板查看当前的 `dataDir` 路径确认。
 
 ---
 
@@ -142,7 +148,21 @@ data/
 cargo build --release
 ```
 
-产物为单个 `whale-model-hub.exe`。
+产物为单个 `whale-model-hub.exe`（便携版，把它和 `data/` 放一起即可用）。
+
+**安装包（`.exe` 安装器）**：由 GitHub Actions 的 `build-windows` 工作流自动构建：
+在仓库 **Actions** 页面手动触发，或推送 `v*` 标签时自动构建，下载 Artifacts 里的
+`whale-model-hub-setup-1.0.0.exe`。安装器会把程序和空的 `data/` 模板装到
+`%LOCALAPPDATA%\WhaleModelHub`，创建桌面/开始菜单快捷方式，免管理员权限。
+本地生成安装包需安装 NSIS，然后运行：
+
+```bash
+python scripts/png_to_ico.py scripts/logo.png scripts/logo.ico 256
+copy target\release\whale-model-hub.exe scripts\
+makensis scripts\installer.nsi
+```
+
+生成的安装包在项目根目录。卸载时默认保留 `data/`（账号数据不会误删）。
 
 ### macOS / Linux
 

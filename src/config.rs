@@ -152,9 +152,12 @@ pub fn user_home() -> PathBuf {
 
 /// 可移植数据目录。优先级：
 ///   1) 环境变量 WHALE_DATA_DIR（部署/测试可覆盖）
-///   2) 当前工作目录下 data/（启动脚本 cd 到项目根时）
-///   3) exe 同级 data/（打包后放到安装目录）
-///   4) USERPROFILE/.whale（最后的兜底）
+///   2) exe 同级 data/（便携版核心：数据永远跟着程序走，与启动方式/工作目录无关）
+///   3) USERPROFILE/.whale（最后的兜底）
+///
+/// 注意：**绝不使用当前工作目录(CWD)**。曾用相对路径 "data"（基于 CWD）作为高优先级，
+/// 导致从双击/快捷方式/不同目录启动时数据落到不同位置，表现为「重开后数据全丢」。
+/// 现在以 exe 所在目录为锚点，换台电脑只要把 exe 旁的数据目录一起带走即可持久保存。
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn home() -> PathBuf {
@@ -165,10 +168,7 @@ pub fn home() -> PathBuf {
         let p = PathBuf::from(d);
         if p.is_dir() || fs::create_dir_all(&p).is_ok() { chosen = Some(p); }
     }
-    if chosen.is_none() {
-        let cwd = PathBuf::from("data");
-        if cwd.is_dir() || fs::create_dir_all(&cwd).is_ok() { chosen = Some(cwd); }
-    }
+    // exe 同级 data/：唯一固定锚点，不依赖 CWD。
     if chosen.is_none() {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
