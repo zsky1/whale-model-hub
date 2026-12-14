@@ -17,10 +17,16 @@ jobs:
   check:
     name: 编译验证（${{ matrix.os }}）
     runs-on: ${{ matrix.os }}
+    # 该账号分配不到 macOS 运行器（排队超时被取消），macOS 只做尽力验证，
+    # 不阻塞 Windows / Linux 的编译结论。
+    continue-on-error: ${{ matrix.experimental == true }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
+        include:
+          - os: macos-latest
+            experimental: true
     steps:
       - uses: actions/checkout@v4
       - name: Setup Rust

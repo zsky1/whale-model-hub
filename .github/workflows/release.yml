@@ -216,6 +216,9 @@ jobs:
   release:
     name: 发布 GitHub Release
     needs: [prepare, build-windows, build-macos, build-linux]
+    # macOS / Linux 构建失败或运行器不可用时，只要 Windows 或 Linux 有产物就照常发布，
+    # 避免一个平台阻塞整个 Release（v1.0.0 曾因此一个附件都没上传）。
+    if: always() && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

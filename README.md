@@ -15,11 +15,12 @@
 
 | 平台 | 一键下载 | 说明 |
 |---|---|---|
-| **Windows** | [下载安装器 .exe](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-setup-1.0.0.exe) | 双击安装到 `%LOCALAPPDATA%\WhaleModelHub`，免管理员权限，带桌面/开始菜单快捷方式 |
-| **macOS** | [下载 .dmg](https://github.com/zsky1/whale-model-hub/releases/latest/download/WhaleModelHub-1.0.0-macos-universal.dmg) | Apple Silicon + Intel 通用版，拖拽安装 |
-| **macOS** | [下载 .app.zip](https://github.com/zsky1/whale-model-hub/releases/latest/download/WhaleModelHub-1.0.0-macos-universal.app.zip) | 解压出应用包，拖进「应用程序」即可 |
+| **Windows** | [下载安装器 .exe](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-setup-1.1.0.exe) | 双击安装到 `%LOCALAPPDATA%\WhaleModelHub`，免管理员权限，带桌面/开始菜单快捷方式 |
+| **Linux** | [下载 .tar.gz](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-1.1.0-linux-x86_64.tar.gz) | 解压即用，后台服务运行（无托盘） |
+| **macOS** | 暂未提供安装包 | 代码已支持 macOS（含托盘、AES 凭据加密）；本机有 Mac 时按[构建](#构建)自行打包，产物可直接上传到 Release |
 
-> 上表链接固定指向 **v1.0.0** 的文件名。有新版本时文件名中的版本号会变化，请以 [最新版本页面](https://github.com/zsky1/whale-model-hub/releases/latest) 里的实际附件名为准。
+> 上表链接固定指向 **v1.1.0** 的文件名。有新版本时文件名中的版本号会变化，请以 [最新版本页面](https://github.com/zsky1/whale-model-hub/releases/latest) 里的实际附件名为准。
+> macOS 安装包会等有 Mac 机器时手动打包补传，不影响 Windows / Linux 使用。
 
 ### 所有版本 / 历史版本
 
@@ -258,7 +259,19 @@ makensis /DAPP_VERSION=<版本号> scripts\installer.nsi
 cargo build --release
 ```
 
-macOS 的 Universal `.app` / `.dmg` 由统一发布工作流自动构建并上传到 GitHub Release，无需本地有 Mac。
+- **macOS**：Universal `.app` / `.dmg` 由统一发布工作流自动构建并上传到 GitHub Release，无需本地有 Mac。
+  `.app` 的数据目录在 `~/Library/Application Support/WhaleModelHub/data`（包内可能只读），
+  也可用 `WHALE_DATA_DIR` 指定。首次打开如被 Gatekeeper 拦住，右键「打开」一次即可。
+- **Linux**：无托盘，作为后台服务运行；Release 里提供 `whale-model-hub-<版本>-linux-x86_64.tar.gz`，
+  解压后 `./start.sh` 前台运行，或用 systemd / `nohup` 常驻：
+
+```bash
+tar -xzf whale-model-hub-1.1.0-linux-x86_64.tar.gz
+cd whale-model-hub-1.1.0-linux-x86_64
+./start.sh            # 前台；默认管理页 http://127.0.0.1:18901/
+```
+
+> 豆包扫码登录需要 Chromium 内核浏览器；纯服务器没有桌面时请用「手动粘贴 Cookie」。
 
 ### 项目结构
 
