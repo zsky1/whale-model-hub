@@ -242,6 +242,26 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
 </section>
 </main>
 <div id="toast"></div>
+<div id="keyEditModal" class="modal-mask">
+  <div class="modal">
+    <h2>修改密钥</h2>
+    <div class="sub" id="keyEditSub">—</div>
+    <div style="display:flex;flex-direction:column;gap:12px">
+      <div><div class="muted" style="font-size:12px;margin-bottom:4px">名称</div><input id="keName" style="width:100%" placeholder="如 cursor"></div>
+      <div class="row" style="gap:10px">
+        <div style="flex:1"><div class="muted" style="font-size:12px;margin-bottom:4px">RPM 上限（0=不限）</div><input id="keRpm" type="number" min="0" style="width:100%"></div>
+        <div style="flex:1"><div class="muted" style="font-size:12px;margin-bottom:4px">Token 配额（0=不限）</div><input id="keQuota" type="number" min="0" style="width:100%"></div>
+      </div>
+      <div><div class="muted" style="font-size:12px;margin-bottom:4px">过期时间（留空=永不过期）</div><input id="keExpire" type="datetime-local" style="width:100%"></div>
+      <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:8px"><input type="checkbox" id="keEnabled"> 启用该密钥</label>
+    </div>
+    <div class="actions">
+      <button class="ghost" onclick="closeKeyEdit()">取消</button>
+      <button class="primary" onclick="saveKeyEdit()">保存修改</button>
+    </div>
+  </div>
+</div>
+
 <div id="loginModal" class="modal-mask">
   <div class="modal">
     <h2>扫码登录 · 添加账号</h2>
@@ -600,9 +620,46 @@ async function loadKeys(){
       <td>${k.requests}</td><td>${k.tokensUsed}</td>
       <td class="mono">${k.rpmLimit||'∞'} / ${k.tokenQuota||'∞'}</td>
       <td>${fmtTime(k.lastUsedAt)}</td>
-      <td><button class="mini ghost" onclick="toggleKey('${esc(k.id)}',${!k.enabled})">${k.enabled?'停用':'启用'}</button>
+      <td><button class="mini" onclick="editKey('${esc(k.id)}')">修改</button>
+          <button class="mini ghost" onclick="toggleKey('${esc(k.id)}',${!k.enabled})">${k.enabled?'停用':'启用'}</button>
           <button class="mini ghost" onclick="delKey('${esc(k.id)}')">删除</button></td></tr>`).join('')||'<tr><td colspan="8" class="muted">暂无密钥</td></tr>';
   }catch(e){toast('加载失败: '+e.message)}
+}
+let _editKeyId=null;
+const toLocalDT=ts=>{if(!ts)return '';const d=new Date(ts);const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;};
+async function editKey(id){
+  try{
+    const d=await api('/admin/keys');
+    const k=(d.keys||[]).find(x=>x.id===id);
+    if(!k){toast('密钥不存在');return;}
+    _editKeyId=id;
+    $('#keyEditSub').textContent=`${k.name} · ${k.fingerprint}`;
+    $('#keName').value=k.name||'';
+    $('#keRpm').value=k.rpmLimit||0;
+    $('#keQuota').value=k.tokenQuota||0;
+    $('#keExpire').value=toLocalDT(k.expiresAt);
+    $('#keEnabled').checked=!!k.enabled;
+    $('#keyEditModal').classList.add('show');
+  }catch(e){toast('加载失败: '+e.message)}
+}
+function closeKeyEdit(){$('#keyEditModal').classList.remove('show');_editKeyId=null;}
+async function saveKeyEdit(){
+  if(!_editKeyId)return;
+  const exp=$('#keExpire').value;
+  const body={
+    id:_editKeyId,
+    name:$('#keName').value.trim()||'default',
+    rpmLimit:parseInt($('#keRpm').value)||0,
+    tokenQuota:parseInt($('#keQuota').value)||0,
+    expiresAt:exp?new Date(exp).getTime():0,
+    enabled:$('#keEnabled').checked,
+  };
+  try{
+    await api('/admin/keys','PUT',body);
+    closeKeyEdit();
+    toast('密钥已更新');
+    loadKeys();
+  }catch(e){toast('保存失败: '+e.message)}
 }
 async function createKey(){
   const body={name:$('#keyName').value||'default',

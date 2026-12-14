@@ -1144,6 +1144,7 @@ mod admin {
                 if let Some(v) = body.get("name").and_then(|x| x.as_str()) { k.name = v.into(); }
                 if let Some(v) = body.get("rpmLimit").and_then(|x| x.as_u64()) { k.rpm_limit = v; }
                 if let Some(v) = body.get("tokenQuota").and_then(|x| x.as_u64()) { k.token_quota = v; }
+                if let Some(v) = body.get("expiresAt").and_then(|x| x.as_u64()) { k.expires_at = v; }
                 let _ = store::save_keys(&keys);
                 return write_json(stream, 200, &serde_json::json!({"ok":true}));
             }
