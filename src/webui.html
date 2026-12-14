@@ -63,8 +63,9 @@ pre{background:#070b16;color:#a9c4ff;border:1px solid var(--line);border-radius:
 .stat-row .s{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
 .stat-row .s .k{font-size:11px;color:var(--muted)}
 .stat-row .s .v{font-size:18px;font-weight:600;margin-top:4px;color:var(--accent2)}
-.modal table{max-height:46vh;overflow:auto;display:block}
-.modal table thead th{position:sticky;top:0;z-index:1}
+.modal .table-scroll{max-height:46vh;overflow:auto}
+.modal .table-scroll table{width:100%;display:table}
+.modal .table-scroll thead th{position:sticky;top:0;z-index:1}
 .modal .link{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:12px;word-break:break-all;color:var(--accent2);font-family:monospace;font-size:12px;line-height:1.6;margin:12px 0}
 .modal .status{display:flex;align-items:center;gap:8px;font-size:13px;margin:14px 0;color:var(--ink)}
 .modal .spin{width:15px;height:15px;border:2px solid var(--line);border-top-color:var(--accent2);border-radius:50%;display:inline-block;animation:spin .8s linear infinite}
@@ -264,7 +265,7 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
     <h2>密钥用量明细</h2>
     <div class="sub" id="kuSub">—</div>
     <div class="stat-row" id="kuStats"></div>
-    <table><thead><tr><th>时间</th><th>模型</th><th>Token（入/出）</th><th>消耗账号</th><th>首字延迟</th><th>结果</th></tr></thead><tbody id="kuBody"></tbody></table>
+    <div class="table-scroll"><table><thead><tr><th>时间</th><th>模型</th><th>Token（入/出）</th><th>消耗账号</th><th>首字延迟</th><th>结果</th></tr></thead><tbody id="kuBody"></tbody></table></div>
     <div class="pager" id="kuPager">
       <span class="info" id="kuPageInfo">—</span>
       <button id="kuPrev" onclick="gotoKuPage(_kuPage-1)">上一页</button>
