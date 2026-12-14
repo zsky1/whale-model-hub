@@ -242,6 +242,15 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
 </section>
 </main>
 <div id="toast"></div>
+<div id="keyUsageModal" class="modal-mask">
+  <div class="modal" style="width:min(760px,100%)">
+    <h2>密钥用量明细</h2>
+    <div class="sub" id="kuSub">—</div>
+    <table><thead><tr><th>模型</th><th>请求</th><th>Token（入/出）</th><th>消耗账号</th><th>最近调用</th></tr></thead><tbody id="kuBody"></tbody></table>
+    <div class="actions"><button class="ghost" onclick="closeKeyUsage()">关闭</button></div>
+  </div>
+</div>
+
 <div id="keyEditModal" class="modal-mask">
   <div class="modal">
     <h2>修改密钥</h2>
@@ -611,20 +620,41 @@ async function saveModels(){
 }
 async function refreshModels(){try{const d=await api('/admin/models/refresh','POST');toast(`已刷新 ${d.count} 个模型`);loadModels()}catch(e){toast(e.message)}}
 
+let _keysCache=[];
 async function loadKeys(){
   try{
     const d=await api('/admin/keys');
-    $('#keysBody').innerHTML=d.keys.map(k=>`<tr>
+    _keysCache=d.keys||[];
+    $('#keysBody').innerHTML=_keysCache.map(k=>`<tr>
       <td>${esc(k.name)}</td><td class="mono">${esc(k.fingerprint)}</td>
       <td><span class="badge ${k.enabled?'ok':'err'}">${k.enabled?'启用':'停用'}</span></td>
       <td>${k.requests}</td><td>${k.tokensUsed}</td>
       <td class="mono">${k.rpmLimit||'∞'} / ${k.tokenQuota||'∞'}</td>
       <td>${fmtTime(k.lastUsedAt)}</td>
-      <td><button class="mini" onclick="editKey('${esc(k.id)}')">修改</button>
+      <td><button class="mini ghost" onclick="showKeyUsage('${esc(k.id)}')">明细</button>
+          <button class="mini" onclick="editKey('${esc(k.id)}')">修改</button>
           <button class="mini ghost" onclick="toggleKey('${esc(k.id)}',${!k.enabled})">${k.enabled?'停用':'启用'}</button>
           <button class="mini ghost" onclick="delKey('${esc(k.id)}')">删除</button></td></tr>`).join('')||'<tr><td colspan="8" class="muted">暂无密钥</td></tr>';
   }catch(e){toast('加载失败: '+e.message)}
 }
+async function showKeyUsage(id){
+  try{
+    const k=_keysCache.find(x=>x.id===id)||{};
+    const d=await api('/admin/usage/by-key');
+    const g=(d.groups||[]).find(x=>x.keyId===id)||{models:[],requests:0,tokens:0};
+    const fmtNum=n=>Number(n||0).toLocaleString();
+    $('#kuSub').textContent=`${k.name||g.keyName||'—'} · ${k.fingerprint||''} · 共 ${fmtNum(g.requests)} 次 · ${fmtNum(g.tokens)} tokens`;
+    const badge=a=>`<span class="badge">${esc(a)}</span>`;
+    $('#kuBody').innerHTML=(g.models||[]).map(m=>`<tr>
+      <td class="mono">${esc(m.model)}</td>
+      <td>${fmtNum(m.requests)}</td>
+      <td>${fmtNum(m.tokensIn)} / ${fmtNum(m.tokensOut)}</td>
+      <td>${(m.accounts||[]).map(badge).join(' ')||'—'}</td>
+      <td>${fmtTime(m.lastAt)}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">该密钥暂无调用记录</td></tr>';
+    $('#keyUsageModal').classList.add('show');
+  }catch(e){toast('明细加载失败: '+e.message)}
+}
+function closeKeyUsage(){$('#keyUsageModal').classList.remove('show');}
 let _editKeyId=null;
 const toLocalDT=ts=>{if(!ts)return '';const d=new Date(ts);const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;};
 async function editKey(id){
