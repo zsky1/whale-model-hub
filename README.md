@@ -223,6 +223,7 @@ Whale Model Hub 把这些差异全部收拢：
 | **macOS** | 解开 `.app.zip` 后替换整个 `.app` 包并重新打开；若该版本只提供 `.dmg`，会打开镜像提示手动拖拽覆盖 |
 
 > 更新检查走 GitHub 公共 API，网络不通时只会在页面提示失败，不影响网关正常转发。
+> 内网或镜像环境可用环境变量 `WHALE_UPDATE_API` 指向自建代理（默认 `https://api.github.com`）。
 > macOS 安装包目前仍需在 Mac 上打包上传，因此该平台的自动更新要等 Release 里存在对应产物才会生效。
 
 ---

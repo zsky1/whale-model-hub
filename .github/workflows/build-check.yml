@@ -99,7 +99,7 @@ jobs:
           set -euo pipefail
           WORK="$RUNNER_TEMP/upd"
           rm -rf "$WORK"
-          mkdir -p "$WORK/app" "$WORK/www" "$WORK/data" "$WORK/pkg/whale-model-hub-9.9.9-linux-x86_64"
+          mkdir -p "$WORK/app" "$WORK/data" "$WORK/pkg/whale-model-hub-9.9.9-linux-x86_64"
           cp target/release/whale-model-hub "$WORK/app/whale-model-hub"
 
           cat > "$WORK/pkg/whale-model-hub-9.9.9-linux-x86_64/whale-model-hub" <<'EOF'
@@ -108,13 +108,13 @@ jobs:
           sleep 120
           EOF
           chmod +x "$WORK/pkg/whale-model-hub-9.9.9-linux-x86_64/whale-model-hub"
-          tar -C "$WORK/pkg" -czf "$WORK/www/pkg.tar.gz" "whale-model-hub-9.9.9-linux-x86_64"
+          tar -C "$WORK/pkg" -czf "$WORK/pkg.tar.gz" "whale-model-hub-9.9.9-linux-x86_64"
 
           export WORK
           python3 - <<'PY' &
           import http.server, json, os, socketserver
           W = os.environ['WORK']
-          SIZE = os.path.getsize(os.path.join(W, 'www', 'pkg.tar.gz'))
+          SIZE = os.path.getsize(os.path.join(W, 'pkg.tar.gz'))
           class H(http.server.SimpleHTTPRequestHandler):
               def __init__(self, *a, **k):
                   super().__init__(*a, directory=W, **k)
@@ -168,11 +168,28 @@ jobs:
           r = json.load(urllib.request.urlopen(req, timeout=30))
           print('apply ->', r.get('ok'), r['job']['status'], r['job']['message'])
           assert r.get('ok') is True
+          import time
+          last = None
+          for _ in range(60):
+              try:
+                  st = json.load(urllib.request.urlopen(B + '/admin/update/status', timeout=10))['job']
+              except Exception:
+                  print('status -> 服务已退出（重启中）')
+                  break
+              if st['status'] != last:
+                  print('job ->', st['status'], round(st.get('progress', 0), 1), st.get('message', ''))
+                  last = st['status']
+              if st['status'] in ('done', 'error'):
+                  break
+              time.sleep(0.5)
           PY
 
           for i in $(seq 1 60); do [ -f "$WORK/marker" ] && break; sleep 0.5; done
           if [ ! -f "$WORK/marker" ]; then
-            echo "FAIL: 更新后进程未重新拉起"; ls -la "$WORK" "$WORK/data" || true; exit 1
+            echo "FAIL: 更新后进程未重新拉起"
+            ls -la "$WORK" "$WORK/data" "$WORK/data/updates" "$WORK/app" 2>&1 || true
+            tail -20 "$WORK/data/whale.log" 2>/dev/null || true
+            exit 1
           fi
           echo "marker -> $(cat "$WORK/marker")"
           head -c 2 "$WORK/app/whale-model-hub"; echo " <- 替换后的文件头（应为 #!）"
