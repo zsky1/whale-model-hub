@@ -122,6 +122,8 @@ jobs:
   build-macos:
     name: 构建 macOS Universal 包
     needs: prepare
+    # 免费账户私有仓库的 macOS 运行器额度有限，失败不阻塞 Windows 安装包发布
+    continue-on-error: true
     runs-on: macos-14
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -193,7 +195,7 @@ jobs:
           name: Whale Model Hub ${{ needs.prepare.outputs.tag }}
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: false
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false
           files: |
             dist/whale-model-hub-setup-*.exe
             dist/*.dmg
