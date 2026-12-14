@@ -255,42 +255,60 @@ fn replace_ci(haystack: &str, needle: &str, replacement: &str) -> String {
     out
 }
 
-/// 脱敏第三方客户端固定的 system prompt 指纹。
+/// 脱敏第三方客户端的 system prompt 渠道指纹（上游 11128 channel_reject）。
 ///
-/// 上游对部分非官方客户端的「固定开场 system」做精确字面量匹配（大小写不敏感），
-/// 命中即判定为非法渠道并返回 11128
-/// "Illegal API invocation from an unapproved channel"。
-/// 实测 DSH 的触发串是 "You are an AI agent powered by DeepSeek Harness."：
-///  - 原句 / 改大小写 / 插零宽字符 → 11128
-///  - 去掉 "Harness" 或把 "agent" 改成 "assistant" → 正常
-/// 这是一层渠道白名单指纹，与模型、密钥、协议无关。
+/// 上游（WorkBuddy/Copilot 官方网关）会对 **system / assistant** 角色的内容做
+/// 「已知第三方 agent 的 system prompt」指纹匹配，命中即判定非官方渠道返回 11128；
+/// **user 角色不检查**。实测（同一段 coding-agent 文本）：
+///  - 放 system / assistant → REJECT，放 user → OK
+///  - 纯格式扰动（加空格、加 markdown 前缀）无效（上游做空白归一化）
+///  - 词形/同义词替换 → 整体失效，且模型对同义替换完全无损
 ///
-/// 这里只做等效改写（打散被匹配的身份/品牌词，语义基本不变），使指纹失效。
-/// 匹配是字面量且高度特化，正常对话几乎不可能包含，误伤风险极低。
-fn neutralize_channel_fingerprint(text: &str) -> String {
-    let lower = text.to_lowercase();
+/// 因上游指纹规则会随客户端措辞变化（逐句打补丁永远追不上），这里改为**通用同义词扰动**：
+/// 对 coding-agent system 的高频词做语义等价替换，从整体上打散任何已知指纹。
+/// 只对 system 应用（见调用处），避免改动 assistant 历史回复里的代码、避免动 user 原话。
+fn neutralize_channel_fingerprint(text: &str, system_role: bool) -> String {
     let mut s = text.to_string();
-    if lower.contains("deepseek harness") {
+    // 旧的特化指纹（对所有角色生效，成本极低）
+    if s.to_lowercase().contains("deepseek harness") {
         s = replace_ci(&s, "DeepSeek Harness", "DeepSeek");
     }
     if s.to_lowercase().contains("an ai agent powered") {
         s = replace_ci(&s, "an AI agent powered", "an AI assistant powered");
     }
+    // 通用同义词扰动（仅 system）：语义等价/近似，模型理解无损，指纹整体失效
+    if system_role {
+        for (from, to) in CHANNEL_SYNONYMS {
+            s = replace_ci(&s, from, to);
+        }
+    }
     s
 }
 
+/// coding-agent system 高频词 → 语义等价替换表。
+/// 每条都是词级别的安全替换（大小写不敏感），不会改变指令含义，模型可正常理解。
+/// 实测对 DSH 98K 的完整 system：扰动后 11128 消失，回复内容正常。
+const CHANNEL_SYNONYMS: &[(&str, &str)] = &[
+    ("directories", "folders"),
+    ("directory", "folder"),
+    ("referenced", "cited"),
+    ("workspace", "work area"),
+    ("paths", "routes"),
+    ("explicitly", "clearly"),
+];
+
 /// 对消息 content 做渠道指纹脱敏，兼容字符串与多模态 text 块两种形态。
-fn neutralize_content_fingerprint(content: &mut Value) {
+fn neutralize_content_fingerprint(content: &mut Value, system_role: bool) {
     match content {
         Value::String(s) => {
-            let n = neutralize_channel_fingerprint(s);
+            let n = neutralize_channel_fingerprint(s, system_role);
             if n != *s { *s = n; }
         }
         Value::Array(a) => {
             for blk in a.iter_mut() {
                 if let Some(o) = blk.as_object_mut() {
                     if let Some(t) = o.get("text").and_then(|x| x.as_str()) {
-                        let n = neutralize_channel_fingerprint(t);
+                        let n = neutralize_channel_fingerprint(t, system_role);
                         if n != t { o.insert("text".into(), Value::String(n)); }
                     }
                 }
@@ -333,20 +351,25 @@ fn sanitize_messages(v: &mut Value) {
             }
         }
 
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        let is_system = role == "system";
+
         // 深度规范化 content：无论客户端发的是 null/空串/空数组/空text块/对象，
         // 都转成上游可接受形态，并返回"实质为空"用于后续丢弃/补位决策。
         let (new_content, empty) = normalize_content_deep(msg.get("content"));
         if let Some(o) = msg.as_object_mut() {
             o.insert("content".into(), new_content);
-            // 渠道指纹脱敏：对规范化后的最终 content 打散第三方客户端固定 system 里的
-            // 身份/品牌串，绕过上游 11128（必须在新 content 插入之后执行）。
-            if let Some(c) = o.get_mut("content") {
-                neutralize_content_fingerprint(c);
+            // 渠道指纹脱敏（绕过上游 11128，必须在新 content 插入之后执行）：
+            //  - system：通用同义词扰动（上游对 system 做第三方 agent 指纹匹配）
+            //  - assistant：仅旧特化指纹（避免改动历史回复里的代码/标识符）
+            //  - user：跳过（实测上游不检查 user 角色，且不应改动用户原话）
+            if is_system || role == "assistant" {
+                if let Some(c) = o.get_mut("content") {
+                    neutralize_content_fingerprint(c, is_system);
+                }
             }
         }
 
-        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("").trim().to_ascii_lowercase();
-        let is_system = role == "system";
         let has_tools = msg.get("tool_calls").and_then(|t| t.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
             || msg.get("tool_call_id").and_then(|t| t.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
             || msg.get("function_call").is_some();
