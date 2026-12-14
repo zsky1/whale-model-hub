@@ -290,7 +290,7 @@ fn fetch_cookies(port: u16) -> Result<(HashMap<String, String>, String), String>
         .to_string();
     let ua = v.get("User-Agent").and_then(|x| x.as_str()).unwrap_or("").to_string();
 
-    let (mut socket, _) = connect(&ws_url).map_err(|e| format!("连接 CDP 失败: {}", e))?;
+    let (mut socket, _) = connect(ws_url.as_str()).map_err(|e| format!("连接 CDP 失败: {}", e))?;
     socket
         .send(Message::Text("{\"id\":1,\"method\":\"Storage.getCookies\"}".to_string().into()))
         .map_err(|e| format!("发送 CDP 指令失败: {}", e))?;

@@ -217,17 +217,18 @@ fn text_of_frame(v: &Value) -> String {
     out
 }
 
-/// 按空行切出完整帧，返回 (帧列表, 剩余未完成缓冲)。
+/// 按空行切出完整帧，返回帧列表并把已消费部分从缓冲里移除。
 fn split_frames(buf: &mut String) -> Vec<String> {
     let mut frames = Vec::new();
     loop {
-        let boundary = buf.find("\r\n\r\n").or_else(|| buf.find("\n\n"));
-        let (idx, sep) = match boundary {
-            Some(i) => {
-                let sep = if buf[i..].starts_with("\r\n\r\n") { 4 } else { 2 };
-                (i, sep)
-            }
-            None => break,
+        // CRLF 与 LF 两种分隔都要认，取最早出现的那个
+        let crlf = buf.find("\r\n\r\n").map(|i| (i, 4usize));
+        let lf = buf.find("\n\n").map(|i| (i, 2usize));
+        let (idx, sep) = match (crlf, lf) {
+            (Some(a), Some(b)) => if a.0 <= b.0 { a } else { b },
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
         };
         let block = buf[..idx].to_string();
         buf.drain(..idx + sep);
