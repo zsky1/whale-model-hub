@@ -7,6 +7,7 @@ mod config;
 mod doubao;
 mod doubao_api;
 mod doubao_auth;
+mod doubao_chat;
 mod gateway;
 mod logging;
 mod logo_data;

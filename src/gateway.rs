@@ -34,6 +34,51 @@ pub struct GatewayState {
     pub refresh_seq: Mutex<u64>,
 }
 
+/// 按模型名决定这次请求使用哪个通道的账号池。
+///
+/// 只在这里做一次判断：一旦锁定通道，换号也只在该通道内进行，
+/// 绝不跨池重试——两边的模型不通用，跨池只会白白消耗额度。
+enum PoolGuard<'a> {
+    WorkBuddy(std::sync::MutexGuard<'a, AccountPool>),
+    Doubao(std::sync::MutexGuard<'a, crate::doubao::DoubaoPool>),
+}
+
+fn acquire_pool<'a>(state: &'a Arc<GatewayState>, model: &str) -> PoolGuard<'a> {
+    if model.starts_with(crate::doubao::MODEL_PREFIX) {
+        PoolGuard::Doubao(state.doubao.lock().unwrap())
+    } else {
+        PoolGuard::WorkBuddy(state.pool.lock().unwrap())
+    }
+}
+
+/// 统一的两通道对话入口。返回的 body 一律是标准 OpenAI SSE，
+/// 所以上层三种协议的转换逻辑不需要知道请求最终走了哪条通道。
+fn route_chat(
+    pool: &mut PoolGuard<'_>,
+    body_json: &str,
+    settings: &Settings,
+    stream_out: Option<&mut crate::upstream::ChunkSink<'_>>,
+) -> Result<crate::upstream::ChatResult, String> {
+    match pool {
+        PoolGuard::WorkBuddy(p) => crate::upstream::chat_with_failover(&mut **p, body_json, settings, stream_out),
+        PoolGuard::Doubao(p) => {
+            if !settings.doubao.enabled {
+                return Err("豆包通道已在设置中关闭".into());
+            }
+            crate::doubao_chat::chat_with_failover(&mut **p, body_json, settings, stream_out).map(|r| {
+                crate::upstream::ChatResult {
+                    body: r.body,
+                    events: r.events,
+                    account: r.account,
+                    first_byte_ms: r.first_byte_ms,
+                    status: 200,
+                    success: true,
+                }
+            })
+        }
+    }
+}
+
 struct Request { method: String, path: String, headers: String, body: String }
 
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
@@ -324,13 +369,14 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
     let body_json = v.to_string();
 
     // 流式：先写 SSE 头，用闭包逐块转换（Responses 增量流式；Anthropic 全量转换故缓冲）
-    let mut pool = state.pool.lock().unwrap();
+    // 按模型名选择通道；豆包请求不会触碰 WorkBuddy 的账号池
+    let mut pool = acquire_pool(state, &model);
     if want_stream {
         // Anthropic/Responses 的转换需要看完整帧边界，用缓冲；Chat 直接真流式转发
         if proto == Protocol::Chat {
             upstream::write_sse_headers(&mut stream);
             let mut sink = |chunk: &[u8]| { let _ = stream.write_all(chunk); let _ = stream.flush(); };
-            let result = upstream::chat_with_failover(&mut pool, &body_json, &settings, Some(&mut sink));
+            let result = route_chat(&mut pool, &body_json, &settings, Some(&mut sink));
             drop(sink); // 释放对 stream 的可变借用，错误帧才能再次写 stream
             drop(pool);
             let (tokens, ev) = match &result {
@@ -365,7 +411,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
                 let out = sink_conv.lock().unwrap().push(chunk);
                 if !out.is_empty() { let _ = stream.write_all(&out); let _ = stream.flush(); }
             };
-            let result = upstream::chat_with_failover(&mut pool, &body_json, &settings, Some(&mut sink));
+            let result = route_chat(&mut pool, &body_json, &settings, Some(&mut sink));
             drop(sink);
             // 流结束：补发残留帧与 completed
             let tail = converter.lock().unwrap().finish();
@@ -393,7 +439,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
             return;
         }
         // Anthropic：仍需缓冲后整体转换
-        let result = upstream::chat_with_failover(&mut pool, &body_json, &settings, None);
+        let result = route_chat(&mut pool, &body_json, &settings, None);
         drop(pool);
         match result {
             Ok(r) => {
@@ -425,7 +471,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
     }
 
     // 非流式：缓冲上游 SSE，转成 JSON
-    let result = upstream::chat_with_failover(&mut pool, &body_json, &settings, None);
+    let result = route_chat(&mut pool, &body_json, &settings, None);
     drop(pool);
     match result {
         Ok(r) => {
@@ -459,6 +505,37 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
 }
 
 fn model_ids(state: &GatewayState) -> Vec<String> {
+    let mut ids = workbuddy_model_ids(state);
+    ids.extend(doubao_model_ids(state));
+    ids
+}
+
+/// 豆包通道对外暴露的模型（`doubao/<key>`）。
+///
+/// 只在该通道开启且至少有一个已登录账号时出现：没有账号却列出模型，
+/// 客户端选过去只会拿到「账号池为空」的报错。
+fn doubao_model_ids(state: &GatewayState) -> Vec<String> {
+    if !state.settings.lock().unwrap().doubao.enabled {
+        return Vec::new();
+    }
+    let has_login = state.doubao.lock().unwrap().accounts.iter().any(|a| a.logged_in);
+    if !has_login {
+        return Vec::new();
+    }
+    if let Ok(text) = std::fs::read_to_string(crate::config::doubao_catalog_path()) {
+        if let Ok(models) = serde_json::from_str::<Vec<crate::doubao_api::DoubaoModel>>(&text) {
+            if !models.is_empty() {
+                return models.iter().map(|m| crate::doubao_api::public_model_id(&m.key)).collect();
+            }
+        }
+    }
+    crate::doubao_api::static_catalog()
+        .iter()
+        .map(|m| crate::doubao_api::public_model_id(&m.key))
+        .collect()
+}
+
+fn workbuddy_model_ids(state: &GatewayState) -> Vec<String> {
     use crate::store::{Catalog, CatalogModel};
     let cat = store::load_catalog();
     if !cat.models.is_empty() {
@@ -1679,6 +1756,10 @@ mod admin {
                 "rate": m.rate,
                 "source": m.source,
             })).collect();
+            // 缓存给 /v1/models 用，避免每次列模型都打上游
+            if let Ok(text) = serde_json::to_string_pretty(&models) {
+                let _ = std::fs::write(crate::config::doubao_catalog_path(), text);
+            }
             return write_json(stream, 200, &serde_json::json!({
                 "models": out, "source": source, "total": out.len(),
             }));

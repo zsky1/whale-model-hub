@@ -59,7 +59,7 @@ fn sec_ch_ua_of(session: &Session) -> &str {
 }
 
 /// 拼接带完整查询参数的 URL。msToken 由 cookie 侧携带时可省略。
-pub fn build_url(path: &str, session: &Session) -> String {
+pub(crate) fn build_url(path: &str, session: &Session) -> String {
     let mut params: Vec<(String, String)> = Vec::new();
     let fp = fingerprint_of(session);
     if !fp.query.is_empty() {
@@ -91,8 +91,7 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-fn apply_headers(mut req: ureq::Request, session: &Session, json: bool) -> ureq::Request {
-    req = req
+pub(crate) fn apply_headers(mut req: ureq::Request, session: &Session, json: bool) -> ureq::Request {    req = req
         .set("User-Agent", ua_of(session))
         .set("Referer", referer_of(session))
         .set("accept", "*/*")
