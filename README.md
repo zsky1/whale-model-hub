@@ -1,0 +1,186 @@
+# Whale Model Hub（鲸鱼模型网关）
+
+一个**独立的、通用的大模型 API 中转网关**。它把你手上已有的多个大模型账号（如 WorkBuddy 等）统一管理起来，对外暴露成一套标准 API，让几乎任何 AI 客户端都能直接调用。
+
+- 单个可执行文件，免安装、开箱即用
+- Windows / macOS 有托盘（菜单栏）常驻，Linux 后台运行
+- 兼容 OpenAI Chat、Anthropic Messages、OpenAI Responses 三大主流协议
+- 真实的账号余额、用量统计、模型列表——所有数据来自上游实时查询，不写死
+
+---
+
+## 它是干什么的
+
+很多 AI 客户端（Claude Code、Cursor、Cline、各种 Agent 工具）都支持自定义 API，但每家账号的获取方式、鉴权头、协议细节都不一样，直接接往往对不上。
+
+Whale Model Hub 把这些差异全部收拢：
+
+```
+你的 AI 客户端  ──标准协议──▶  Whale Model Hub  ──自动适配/换号──▶  上游大模型账号池
+ (WorkBuddy /                    (本地 18900 端口)                    (多个账号，自动轮换)
+  Qoder / Trae /                                                     
+  DSH / 任意 OpenAI                                                  
+  / Anthropic 客户端)                                                
+```
+
+你只需要在客户端里填一个 Base URL 和密钥，剩下的账号管理、负载均衡、限流切换、协议转换都由网关完成。
+
+### 主要特性
+
+| 特性 | 说明 |
+|---|---|
+| **三协议统一** | 同一套服务同时提供 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses 端点；图片、工具调用、流式输出全部支持 |
+| **多账号池** | 集中管理多个上游账号，自动检测余额与限流状态，失败自动换号重试；支持手动把账号加入/移出池 |
+| **真实数据** | 余额、调用量、Token 消耗、模型列表均为上游实时数据；按密钥、按模型、逐条明细统计，时间倒序、分页展示 |
+| **扫码 / 导入** | 管理页扫码登录自动入池；支持一键导入 WorkBuddy 导出的账号 JSON（自动去重、兼容多种格式） |
+| **每日自动化** | 内置签到、领福利、点亮、兑换等自动化任务，可定时执行 |
+| **渠道兼容** | 自动适配并脱敏各类第三方客户端的 system 提示词，绕过上游渠道校验（`11128` 等），WorkBuddy / Qoder / Trae / DSH 等均可使用 |
+| **深度思考模型** | 正确处理 `reasoning_content`，推理模型的输出不会丢失 |
+| **单实例锁** | 通过独立锁端口防止重复启动，占用时自动顺延端口 |
+| **跨平台** | 单 exe；macOS 提供 Universal `.app` / `.dmg` 自动构建 |
+
+---
+
+## 快速上手
+
+### 1. 启动
+
+直接双击 `whale-model-hub.exe`（Windows），或命令行运行：
+
+```bash
+./whale-model-hub.exe
+```
+
+启动后浏览器会自动打开管理页。默认：
+
+- **管理页**：<http://127.0.0.1:18901/>
+- **对外 API**：<http://127.0.0.1:18900/v1>
+
+命令行选项：
+
+```
+  --host <地址>       监听地址，默认 127.0.0.1
+  --port <端口>       对外 API 端口，默认 18900（被占用会自动顺延）
+  --admin-port <端口> 管理页端口，默认 18901
+  --data-dir <目录>   数据目录（也可用环境变量 WHALE_DATA_DIR）
+  --allow-lan         等价于 --host 0.0.0.0（请同时设置管理令牌）
+  --no-browser        不自动打开浏览器
+  --open-browser      启动后打开浏览器（Linux 默认不开）
+  --help              显示帮助
+```
+
+环境变量：
+
+- `WHALE_DATA_DIR`：数据目录
+- `WHALE_ADMIN_TOKEN`：管理接口令牌（公网 / 局域网部署强烈建议设置）
+
+### 2. 配置账号
+
+在管理页「账号池」里扫码登录，或导入已有的账号 JSON 文件。系统会自动检测账号状态与余额。
+
+### 3. 创建 API 密钥
+
+在「API 密钥」页创建一个密钥，复制出来给客户端用。
+
+### 4. 配置你的客户端
+
+在任意客户端里把 Base URL 设为 `http://127.0.0.1:18900/v1`，密钥填上一步创建的值。三种协议端点：
+
+| 协议 | 端点 | 鉴权头 |
+|---|---|---|
+| OpenAI Chat | `POST /v1/chat/completions` | `Authorization: Bearer <密钥>` |
+| Anthropic Messages | `POST /v1/messages` | `x-api-key: <密钥>` |
+| OpenAI Responses | `POST /v1/responses` | `Authorization: Bearer <密钥>` |
+| 模型列表 | `GET /v1/models` | `Bearer` / `x-api-key` |
+
+模型名带不带 `workbuddy/` 前缀都可以，网关会自动处理。管理页「接入示例」标签里有针对各客户端的完整配置样例。
+
+---
+
+## 管理页功能
+
+管理页（`18901`）分为以下面板：
+
+| 面板 | 功能 |
+|---|---|
+| **总览** | 服务状态、账号与调用概况、快速上手指引 |
+| **账号池** | 扫码登录、导入/导出、余额刷新、状态检测、手动加入/移出池、删除账号 |
+| **模型池** | 查看/刷新可用模型，配置模型选项 |
+| **API 密钥** | 创建、编辑、删除密钥；受保护密钥标识 |
+| **用量信息** | 调用总量、Token 统计、成功率；逐条明细（时间、账号、Token 量），时间倒序、每页 50 条；按密钥筛选 |
+| **设置与限流** | 功能开关、限流与冷却策略、局域网访问设置 |
+| **诊断** | 一键体检、清空用量/活动记录等运维操作 |
+| **接入示例** | 各客户端配置样例 |
+
+---
+
+## 数据存储
+
+所有数据都放在**数据目录**（默认程序旁的 `data/`，可用 `WHALE_DATA_DIR` 指定）：
+
+```
+data/
+├── settings.json           设置
+├── api-keys.json           API 密钥（含指纹，不存明文）
+├── account-states.json     账号状态（限流/冷却/余额等）
+├── usage.jsonl             逐条调用记录
+├── credentials/            自持账号凭据
+└── whale.log               运行日志
+```
+
+数据不上传，全部本地保存。
+
+---
+
+## 构建
+
+### Windows
+
+需要 Rust 工具链（GNU 或 MSVC）与 `windres`（用于打包管理员权限 manifest）：
+
+```bash
+cargo build --release
+```
+
+产物为单个 `whale-model-hub.exe`。
+
+### macOS / Linux
+
+核心代码为纯 Rust，按平台条件编译托盘依赖：
+
+```bash
+cargo build --release
+```
+
+macOS 的 Universal `.app` / `.dmg` 由 GitHub Actions 自动构建：在仓库 **Actions** 页面手动触发 `build-macos` 工作流，或在推送 `v*` 标签时自动构建，产物在对应运行的 Artifacts 中下载，无需本地有 Mac。
+
+### 项目结构
+
+```
+src/
+├── main.rs          入口、命令行参数、单实例锁、托盘启动
+├── config.rs        配置读写
+├── store.rs         数据持久化（密钥、账号状态、用量）
+├── accounts.rs      账号池管理、状态分类、换号逻辑
+├── upstream.rs      上游请求、重试与故障转移
+├── protocols.rs     三协议适配、消息清洗、图片处理、渠道指纹脱敏
+├── gateway.rs       HTTP 服务与全部 API 端点
+├── tray.rs          托盘（macOS/Linux）
+├── tray_win.rs      托盘（Windows）
+├── webui.html       管理页（单文件前端）
+└── logo_data.rs     内嵌图标资源
+```
+
+---
+
+## 安全提示
+
+- 默认只监听 `127.0.0.1`，管理页无外网暴露风险。
+- 如需局域网/公网访问（`--allow-lan`），**务必设置 `WHALE_ADMIN_TOKEN`**，否则管理页与密钥将无保护地暴露。
+- API 密钥以指纹形式保存，明文只在创建时显示一次，请妥善保管。
+
+---
+
+## 许可
+
+自用项目，供个人合法合规使用。请遵守上游服务条款。
