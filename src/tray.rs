@@ -117,7 +117,10 @@ fn show_startup_balloon(title: &str, text: &str) {
 
 /// 进入托盘事件循环；正常退出时结束进程。
 pub fn run(console_url: String, api_url: String) -> Result<(), String> {
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    // macOS 的 set_activation_policy / set_dock_visibility 需要 &mut，
+    // 其它平台用不到 mut，这里用 allow 消除告警而不是分叉构造。
+    #[allow(unused_mut)]
+    let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
     {
         event_loop.set_activation_policy(ActivationPolicy::Accessory);

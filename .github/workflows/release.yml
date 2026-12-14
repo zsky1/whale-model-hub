@@ -177,9 +177,45 @@ jobs:
           path: out/mac/*
           if-no-files-found: error
 
+  build-linux:
+    name: 构建 Linux 二进制包
+    needs: prepare
+    # Linux 不需要托盘依赖，失败同样不阻塞 Windows 发布
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release
+      - name: Package tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="whale-model-hub-${VERSION}-linux-x86_64"
+          mkdir -p "out/linux/$NAME"
+          cp target/release/whale-model-hub "out/linux/$NAME/"
+          cp README.md CHANGELOG.md "out/linux/$NAME/"
+          cat > "out/linux/$NAME/start.sh" <<'EOF'
+          #!/usr/bin/env sh
+          # 前台运行（关闭终端即停止）。后台常驻可用 systemd 或 nohup。
+          cd "$(dirname "$0")" && exec ./whale-model-hub "$@"
+          EOF
+          chmod +x "out/linux/$NAME/start.sh" "out/linux/$NAME/whale-model-hub"
+          tar -C out/linux -czf "out/linux/$NAME.tar.gz" "$NAME"
+          ls -lh out/linux/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: out/linux/*.tar.gz
+          if-no-files-found: error
+
   release:
     name: 发布 GitHub Release
-    needs: [prepare, build-windows, build-macos]
+    needs: [prepare, build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -200,3 +236,4 @@ jobs:
             dist/whale-model-hub-setup-*.exe
             dist/*.dmg
             dist/*.app.zip
+            dist/*.tar.gz
