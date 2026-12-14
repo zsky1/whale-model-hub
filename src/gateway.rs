@@ -1513,6 +1513,14 @@ mod admin {
                     if let Some(v) = a.get("auto_lightup").and_then(|x| x.as_bool()) { s.accounts.auto_lightup = v; }
                     if let Some(v) = a.get("test_size").and_then(|x| x.as_str()) { s.accounts.test_size = v.to_string(); }
                 }
+                if let Some(d) = body.get("doubao") {
+                    if let Some(v) = d.get("enabled").and_then(|x| x.as_bool()) { s.doubao.enabled = v; }
+                    if let Some(v) = d.get("pool_enabled").and_then(|x| x.as_bool()) {
+                        s.doubao.pool_enabled = v;
+                        state.doubao.lock().unwrap().pool_enabled = v;
+                    }
+                    if let Some(v) = d.get("gap_ms").and_then(|x| x.as_u64()) { s.doubao.gap_ms = v; }
+                }
                 let _ = config::save_settings(&s);
             }
             return write_json(stream, 200, &serde_json::json!({"ok":true}));

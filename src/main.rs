@@ -1,6 +1,9 @@
 //! Whale 无界面服务：后台运行 + 浏览器管理页 + 统一 API 网关。
 //! 不依赖 WebView2 / Tauri，可在 Windows / Linux / macOS 上作为服务部署。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// 豆包对话请求体是深度嵌套的 JSON（option → model_config → aggregate_params），
+// json! 宏默认递归上限 128 不够用。
+#![recursion_limit = "512"]
 
 mod accounts;
 mod config;

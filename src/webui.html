@@ -57,6 +57,15 @@ pre{background:#070b16;color:#a9c4ff;border:1px solid var(--line);border-radius:
 .keybox{background:rgba(77,141,255,.1);border:1px dashed var(--accent);border-radius:8px;padding:12px;word-break:break-all;font-family:monospace;color:var(--accent2)}
 #toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%);background:var(--accent);color:#fff;padding:11px 22px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .25s;pointer-events:none;z-index:99;box-shadow:0 8px 30px rgba(0,0,0,.4)}
 #toast.show{opacity:1}
+.subtabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
+.subtabs button{background:var(--panel2);border:1px solid var(--line);color:var(--muted);padding:8px 16px;border-radius:8px;font-size:13px}
+.subtabs button:hover{color:var(--ink);border-color:var(--accent)}
+.subtabs button.active{background:rgba(77,141,255,.16);border-color:var(--accent);color:var(--accent2)}
+.pool-pane{display:none}.pool-pane.active{display:block}
+.qbar{height:6px;border-radius:3px;background:var(--panel2);overflow:hidden;margin-top:6px;width:120px}
+.qbar i{display:block;height:100%;background:var(--ok)}
+.qbar i.warn{background:var(--warn)}
+.qbar i.err{background:var(--err)}
 .modal-mask{position:fixed;inset:0;background:rgba(3,7,18,.72);display:none;align-items:center;justify-content:center;z-index:100;padding:20px}
 .modal-mask.show{display:flex}
 .modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px;width:min(560px,100%);box-shadow:0 20px 60px rgba(0,0,0,.5)}
@@ -123,6 +132,11 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
 
 <!-- 账号池 -->
 <section id="tab-accounts" class="tab">
+  <div class="subtabs">
+    <button class="active" data-pool="workbuddy" onclick="switchPool('workbuddy')">WorkBuddy 账号池</button>
+    <button data-pool="doubao" onclick="switchPool('doubao')">豆包账号池 <span class="tag" id="doubaoDot">0</span></button>
+  </div>
+  <div id="pool-workbuddy" class="pool-pane active">
   <div class="card"><h2>账号池 <span class="tag">本项目自持凭据</span></h2>
     <div class="row" style="margin-bottom:14px;flex-wrap:wrap;gap:10px">
       <button class="ghost" onclick="refreshAccounts(this)">重新扫描</button>
@@ -170,6 +184,29 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
   </div>
   <div class="card"><h2>活动记录 <button class="ghost" style="float:right" onclick="clearActivity()">清空</button></h2>
     <div id="activityList" class="mono" style="max-height:260px;overflow:auto"><span class="muted">加载中…</span></div>
+  </div>
+  </div>
+
+  <div id="pool-doubao" class="pool-pane">
+    <div class="card">
+      <h2>豆包通道 <span class="tag" id="doubaoState">读取中…</span></h2>
+      <div class="row" style="margin-bottom:12px;flex-wrap:wrap;gap:10px">
+        <button class="primary" onclick="startDoubaoLogin(this)">扫码登录</button>
+        <button class="ghost" onclick="openDoubaoCookie()">手动粘贴 Cookie</button>
+        <button class="ghost" onclick="refreshDoubaoQuota(this)">刷新额度</button>
+        <button class="ghost" onclick="loadDoubaoModels(this)">刷新模型目录</button>
+      </div>
+      <p class="hint">豆包与 WorkBuddy 的账号池完全独立：这里的登录、冷却、额度都不影响上方 WorkBuddy 账号。豆包通道依赖 Windows 凭据保护，暂仅支持 Windows。</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>账号</th><th>状态</th><th>套餐</th><th>套餐积分</th><th>赠送额度</th><th>重置 / 到期</th><th>最近检查</th><th>操作</th></tr></thead>
+        <tbody id="doubaoBody"></tbody>
+      </table></div>
+    </div>
+    <div class="card">
+      <h2>豆包模型 <span class="tag" id="doubaoModelSource">尚未加载</span></h2>
+      <div id="doubaoModels" class="muted">点上方「刷新模型目录」从豆包接口读取</div>
+      <p class="hint">对外模型名统一加 <code>doubao/</code> 前缀，例如 <code>doubao/3</code>，与 WorkBuddy 的模型不会撞名。标记「工作任务·暂不支持」的模型本期尚未接入。</p>
+    </div>
   </div>
 </section>
 
@@ -240,6 +277,14 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
       <label class="switch"><input type="checkbox" id="featUsageId"> 官方身份头(usageIdentity)</label>
     </div>
     <p class="hint">生图/生视频会真实消耗积分，默认关闭。启用后由调用方显式触发。</p>
+  </div>
+  <div class="card"><h2>豆包通道 <span class="tag">独立账号体系</span></h2>
+    <div class="row" style="gap:20px;flex-wrap:wrap">
+      <label class="switch"><input type="checkbox" id="dbEnabled"> 启用豆包通道</label>
+      <label class="switch"><input type="checkbox" id="dbPoolEnabled"> 豆包自动换号</label>
+      <label>请求间隔(ms) <input id="dbGap" type="number" min="0" step="500" style="width:120px"></label>
+    </div>
+    <p class="hint">关闭后 <code>doubao/*</code> 模型会从模型列表消失，请求直接报错；已保存的豆包账号不受影响。豆包对自动化请求敏感，建议间隔不低于 2000ms。</p>
   </div>
 </section>
 
@@ -313,6 +358,31 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
     </div>
   </div>
 </div>
+
+<div id="doubaoLoginModal" class="modal-mask">
+  <div class="modal">
+    <h2>豆包扫码登录</h2>
+    <div class="sub" id="doubaoLoginSub">正在启动浏览器…</div>
+    <div class="status"><span class="spin"></span><span id="doubaoLoginStatus">请在弹出的浏览器里完成扫码或手机号验证</span></div>
+    <p class="hint">登录成功后窗口会自动关闭，会话用 Windows 凭据保护加密保存。若未弹出浏览器，请确认已安装 Chrome 或 Edge，或改用手动粘贴 Cookie。</p>
+    <div class="actions">
+      <button class="ghost" onclick="cancelDoubaoLogin()">取消</button>
+    </div>
+  </div>
+</div>
+
+<div id="doubaoCookieModal" class="modal-mask">
+  <div class="modal" style="width:min(680px,100%)">
+    <h2>手动粘贴豆包 Cookie</h2>
+    <div class="sub">从已登录豆包的浏览器开发者工具 → 网络请求里复制 Cookie 请求头</div>
+    <textarea id="doubaoCookie" placeholder="sessionid=...; sessionid_ss=...; sid_tt=...; uid_tt=..." style="width:100%;height:150px;background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px;font-family:monospace;font-size:12px;outline:none"></textarea>
+    <div style="margin-top:10px"><input id="doubaoUa" style="width:100%" placeholder="可选：浏览器 User-Agent，留空使用豆包桌面身份"></div>
+    <div class="actions">
+      <button class="ghost" onclick="closeDoubaoCookie()">取消</button>
+      <button class="primary" onclick="importDoubaoCookie(this)">保存</button>
+    </div>
+  </div>
+</div>
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -337,11 +407,17 @@ document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>{
 async function loadOverview(){
   try{
     const d=await api('/admin/doctor');
+    let extra=[];
+    try{
+      const ds=await api('/admin/doubao/status');
+      extra=[['豆包账号',(ds.loggedIn||0)+' / '+(ds.accounts||0)],['豆包通道',ds.supported?(ds.enabled?'已启用':'已关闭'):'仅 Windows']];
+      $('#doubaoDot').textContent=ds.loggedIn||0;
+    }catch(e){}
     $('#statGrid').innerHTML=[
-      ['网关状态','运行中'],['可用账号',d.usable+' / '+d.accounts],
-      ['模型数',d.models],['API 密钥',d.apiKeys],
+      ['网关状态','运行中'],['WorkBuddy 账号',d.usable+' / '+d.accounts],
+      ['模型数',d.models],['API 密钥',d.apiKeys],...extra,
     ].map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join('');
-    $('#gwStatus').textContent=`● 运行中 · ${d.accounts} 账号 · v${d.version}`;
+    $('#gwStatus').textContent=`● 运行中 · ${d.accounts} WorkBuddy 账号 · v${d.version}`;
     $('#baseUrl').textContent=`http://127.0.0.1:${(d.server||'').split(':').pop()||18900}/v1`;
   }catch(e){$('#gwStatus').textContent='○ 网关未连接';toast('加载失败: '+e.message)}
 }
@@ -354,6 +430,143 @@ const fmtCool=s=>{if(!s)return '—';const t=new Date(s);return isNaN(t)?String(
 let _creditsBusy=false;
 const fmtAgo=iso=>{if(!iso)return '—';const t=new Date(iso);if(isNaN(t))return '—';const m=Math.floor((Date.now()-t.getTime())/60000);return m<1?'刚刚':m<60?(m+' 分钟前'):m<1440?(Math.floor(m/60)+' 小时前'):(Math.floor(m/1440)+' 天前')};
 const dotOf=a=>a.usable?'#3fb950':'#e3b341';
+
+// ---------------- 豆包账号池（与 WorkBuddy 完全独立） ----------------
+function switchPool(name){
+  document.querySelectorAll('.subtabs button').forEach(b=>b.classList.toggle('active',b.dataset.pool===name));
+  document.querySelectorAll('.pool-pane').forEach(p=>p.classList.toggle('active',p.id==='pool-'+name));
+  if(name==='doubao') loadDoubao();
+}
+const fmtCd=ts=>{
+  if(!ts) return '—';
+  const d=ts-Date.now();
+  if(d<=0) return '已到期';
+  const h=Math.floor(d/3600000);
+  if(h<1) return Math.max(1,Math.floor(d/60000))+' 分钟后';
+  if(h<48) return h+' 小时后';
+  return Math.floor(h/24)+' 天后';
+};
+async function loadDoubaoStatus(){
+  try{
+    const st=await api('/admin/doubao/status');
+    $('#doubaoDot').textContent=st.loggedIn||0;
+    $('#doubaoState').textContent=st.supported?(st.enabled?'已启用':'已关闭'):'仅 Windows 可用';
+    return st;
+  }catch(e){ $('#doubaoState').textContent='读取失败'; return null }
+}
+function renderDoubao(list){
+  const tb=$('#doubaoBody');
+  if(!list.length){
+    tb.innerHTML='<tr><td colspan="8" class="muted">还没有豆包账号，点上方「扫码登录」或「手动粘贴 Cookie」添加</td></tr>';
+    return;
+  }
+  tb.innerHTML=list.map(a=>{
+    const pct=a.packageTotal>0?Math.min(100,a.packageUsed/a.packageTotal*100):0;
+    const cls=pct>=90?'err':pct>=70?'warn':'';
+    const state=!a.loggedIn?'<span class="badge err">需重新登录</span>'
+      :a.exhausted?'<span class="badge warn">额度耗尽</span>'
+      :a.cooldownUntil?'<span class="badge warn">冷却中</span>'
+      :'<span class="badge ok">可用</span>';
+    const err=a.lastError?`<div class="muted" style="font-size:11px;max-width:220px">${esc(a.lastError)}</div>`:'';
+    return `<tr>
+      <td><b>${esc(a.nickname||a.id)}</b><div class="muted" style="font-size:11px">${esc(a.id)}</div></td>
+      <td>${state}${err}</td>
+      <td>${esc(a.plan||'—')}</td>
+      <td>${a.packageTotal>0?`${Math.round(a.packageUsed)} / ${Math.round(a.packageTotal)}`:'—'}<div class="qbar"><i class="${cls}" style="width:${pct}%"></i></div></td>
+      <td>${a.incentiveTotal>0?`${Math.round(a.incentiveUsed)} / ${Math.round(a.incentiveTotal)}`:'—'}</td>
+      <td>${a.packageResetsAt?('重置 '+fmtCd(a.packageResetsAt)):'—'}${a.incentiveExpiresAt?`<div class="muted" style="font-size:11px">赠送 ${fmtCd(a.incentiveExpiresAt)}</div>`:''}</td>
+      <td>${a.lastChecked?fmtTime(a.lastChecked):'—'}</td>
+      <td><button class="mini ghost" onclick="deleteDoubao('${esc(a.id)}')">删除</button></td>
+    </tr>`;
+  }).join('');
+}
+async function loadDoubao(){
+  const st=await loadDoubaoStatus();
+  if(st&&st.supported===false){
+    $('#doubaoBody').innerHTML='<tr><td colspan="8" class="muted">豆包通道仅支持 Windows，本机不可用</td></tr>';
+    return;
+  }
+  try{
+    const d=await api('/admin/doubao/accounts');
+    renderDoubao(d.accounts||[]);
+  }catch(e){ toast('豆包账号读取失败：'+e.message) }
+}
+let _dbLoginId=null,_dbTimer=null;
+async function startDoubaoLogin(btn){
+  if(btn) btn.disabled=true;
+  try{
+    const r=await api('/admin/doubao/login/start','POST',{});
+    _dbLoginId=r.loginId;
+    $('#doubaoLoginModal').style.display='flex';
+    $('#doubaoLoginSub').textContent='浏览器已启动，请在新窗口完成扫码或手机号验证';
+    $('#doubaoLoginStatus').textContent='等待登录中…';
+    if(_dbTimer) clearInterval(_dbTimer);
+    _dbTimer=setInterval(pollDoubaoLogin,2000);
+  }catch(e){ toast(e.message) }
+  finally{ if(btn) btn.disabled=false }
+}
+async function pollDoubaoLogin(){
+  if(!_dbLoginId) return;
+  try{
+    const r=await api('/admin/doubao/login/poll','POST',{loginId:_dbLoginId});
+    if(r.pending) return;
+    if(_dbTimer){clearInterval(_dbTimer);_dbTimer=null}
+    _dbLoginId=null;
+    closeDoubaoLogin();
+    toast('豆包账号已添加');
+    loadDoubao();
+  }catch(e){
+    if(_dbTimer){clearInterval(_dbTimer);_dbTimer=null}
+    _dbLoginId=null;
+    $('#doubaoLoginStatus').textContent='登录未完成：'+e.message;
+    toast('豆包登录失败：'+e.message);
+  }
+}
+function closeDoubaoLogin(){ $('#doubaoLoginModal').style.display='none' }
+function cancelDoubaoLogin(){
+  if(_dbTimer){clearInterval(_dbTimer);_dbTimer=null}
+  if(_dbLoginId){ api('/admin/doubao/login/cancel','POST',{loginId:_dbLoginId}).catch(()=>{}); _dbLoginId=null }
+  closeDoubaoLogin();
+}
+function openDoubaoCookie(){ $('#doubaoCookieModal').style.display='flex' }
+function closeDoubaoCookie(){ $('#doubaoCookieModal').style.display='none' }
+async function importDoubaoCookie(btn){
+  const cookie=$('#doubaoCookie').value.trim();
+  if(!cookie){ toast('请粘贴豆包 Cookie'); return }
+  btn.disabled=true;
+  try{
+    await api('/admin/doubao/import','POST',{cookie,userAgent:$('#doubaoUa').value.trim()});
+    $('#doubaoCookie').value='';$('#doubaoUa').value='';
+    closeDoubaoCookie(); toast('豆包账号已保存'); loadDoubao();
+  }catch(e){ toast(e.message) } finally{ btn.disabled=false }
+}
+async function refreshDoubaoQuota(btn){
+  btn.disabled=true;
+  try{
+    const r=await api('/admin/doubao/refresh','POST',{});
+    toast(`已刷新 ${r.refreshed||0} 个账号${(r.errors&&r.errors.length)?`，${r.errors.length} 个失败`:''}`);
+    loadDoubao();
+  }catch(e){ toast(e.message) } finally{ btn.disabled=false }
+}
+async function deleteDoubao(id){
+  if(!confirm('确定删除该豆包账号？本机保存的会话也会一起删除。')) return;
+  try{ await api('/admin/doubao/delete','POST',{id}); toast('已删除'); loadDoubao() }
+  catch(e){ toast(e.message) }
+}
+async function loadDoubaoModels(btn){
+  if(btn) btn.disabled=true;
+  try{
+    const d=await api('/admin/doubao/models');
+    $('#doubaoModelSource').textContent=d.source==='remote'?'来自豆包接口':'离线兜底目录';
+    $('#doubaoModels').innerHTML=(d.models||[]).map(m=>`<div class="row" style="gap:10px;padding:7px 0;border-bottom:1px solid var(--line)">
+      <code class="mono" style="min-width:280px">${esc(m.id)}</code>
+      <span>${esc(m.name)}</span>
+      ${m.taskOnly?'<span class="badge warn">工作任务·暂不支持</span>':''}
+      ${m.rate?`<span class="badge">${esc(m.rate)}</span>`:''}
+    </div>`).join('')||'<span class="muted">暂无模型</span>';
+  }catch(e){ toast(e.message) } finally{ if(btn) btn.disabled=false }
+}
+
 async function loadAccounts(){
   try{
     const d=await api('/admin/accounts');
@@ -393,6 +606,7 @@ async function loadAccounts(){
     // 运营状态要打 28 个上游请求，做 60 秒节流，避免每次刷新列表都重查
     if(!window._opsAt||Date.now()-window._opsAt>60000){window._opsAt=Date.now();loadOpsStatus()}
     loadActivity();
+    loadDoubaoStatus();
   }catch(e){toast('加载失败: '+e.message)}
 }
 async function testAccount(id,btn){
@@ -840,12 +1054,17 @@ async function loadSettings(){
     $('#featImage').checked=d.features.image_gen;$('#featVideo').checked=d.features.video_gen;
     
     $('#featUsageId').checked=d.features.usage_identity;
+    const db=d.doubao||{};
+    $('#dbEnabled').checked=db.enabled!==false;
+    $('#dbPoolEnabled').checked=db.pool_enabled!==false;
+    $('#dbGap').value=db.gap_ms??2000;
   }catch(e){toast('加载失败: '+e.message)}
 }
 async function saveSettings(){
   await api('/admin/settings','POST',{
     limits:{rpm:parseInt($('#limRpm').value)||0,tpm:parseInt($('#limTpm').value)||0,concurrency:parseInt($('#limConc').value)||0},
-    features:{image_gen:$('#featImage').checked,video_gen:$('#featVideo').checked,usage_identity:$('#featUsageId').checked}});
+    features:{image_gen:$('#featImage').checked,video_gen:$('#featVideo').checked,usage_identity:$('#featUsageId').checked},
+    doubao:{enabled:$('#dbEnabled').checked,pool_enabled:$('#dbPoolEnabled').checked,gap_ms:parseInt($('#dbGap').value)||0}});
   toast('设置已保存');
 }
 async function loadDoctor(){
