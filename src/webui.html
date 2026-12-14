@@ -438,7 +438,13 @@ async function checkUpdate(silent){
   if(!silent){btn.disabled=true;btn.textContent='检查中…'}
   let d;
   try{
-    d=await api('/admin/update/check','POST',{});
+    if(silent){
+      // 自动检查优先用服务端缓存，避免每次开页面都打 GitHub API（未鉴权有速率限制）
+      const st=await api('/admin/update/status');
+      d=(st&&st.latest)?st.latest:await api('/admin/update/check','POST',{});
+    }else{
+      d=await api('/admin/update/check','POST',{});
+    }
   }catch(e){
     btn.disabled=false;btn.classList.remove('hot');btn.textContent='检查更新';
     if(!silent)toast('检查更新失败：'+e.message);
