@@ -9,8 +9,14 @@ use serde::{Deserialize, Serialize};
 
 const CHAT_ORIGIN: &str = "https://www.doubao.com";
 const QUOTA_PATH: &str = "/alice/commerce/sale/subscription/quota/summary/";
+const OVERVIEW_PATH: &str = "/alice/commerce/sale/subscription/overview";
 const ACCOUNT_PATH: &str = "/passport/account/info/v2/";
 const BRIEF_LIST_PATH: &str = "/alice/slot/action_bar_v3/brief_list";
+
+/// 签到活动组（网页端与桌面端通用的固定值）。
+pub const CAMPAIGN_GROUP: &str = "pc_incentive_task_mvp_v3";
+const CAMPAIGN_DETAIL_PATH: &str = "/alice/ug/campaign/v3/detail/";
+const CHECKIN_PATH: &str = "/alice/ug/campaign/landing/checkin";
 
 /// 默认助手，模型由服务端按 model_item_key 路由。
 pub const DEFAULT_BOT_ID: &str = "7338286299411103781";
@@ -122,6 +128,8 @@ pub struct QuotaSnapshot {
     pub incentive_used: f64,
     pub incentive_total: f64,
     pub incentive_expires_at: u64,
+    /// 最近一次读取失败原因（有额度数据时只作提示，不当作失败）
+    pub error: Option<String>,
 }
 
 fn num(v: &serde_json::Value) -> f64 {
@@ -200,22 +208,199 @@ fn parse_quota(v: &serde_json::Value) -> QuotaSnapshot {
 }
 
 /// 读取额度。失败返回 Err，由调用方决定是否展示为「暂时读不到」。
+///
+/// 两个关键坑（2026-12 抓包实测）：
+/// 1. `quota/summary/` **只接受 POST**，GET 是 404 —— 旧代码一直用 GET，所以永远读不到额度；
+/// 2. 免费账号没有订阅窗口，`window_limit_section` 是空的；真实可用额度在
+///    `subscription/overview?aid=1044603` 的 `incentive_quota_entitlements[]` 里。
+///    这里先读 summary，空或失败再回读 overview，两者合并成同一份快照。
 pub fn fetch_quota(session: &Session) -> Result<QuotaSnapshot, String> {
     if !session.has_session() {
         return Err("缺少 sessionid，请重新登录或重新粘贴 Cookie".into());
     }
+
     let url = build_url(QUOTA_PATH, session);
-    let req = apply_headers(ureq::get(&url), session, false);
-    let resp = req
+    let req = apply_headers(ureq::post(&url), session, true);
+    let summary: Result<serde_json::Value, String> = match req
         .timeout(std::time::Duration::from_secs(15))
-        .call()
-        .map_err(|e| format!("额度请求失败: {}", e))?;
-    let v: serde_json::Value = resp.into_json().map_err(|e| format!("额度响应解析失败: {}", e))?;
-    if v.get("code").and_then(|x| x.as_i64()).map(|c| c != 0).unwrap_or(false) {
-        let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("unknown");
-        return Err(format!("额度接口返回错误: {}", msg));
+        .send_string("{}")
+    {
+        Ok(resp) => resp.into_json().map_err(|e| format!("额度响应解析失败: {}", e)),
+        Err(ureq::Error::Status(code, _)) => Err(format!("额度接口 HTTP {}", code)),
+        Err(e) => Err(format!("额度请求失败: {}", e)),
+    };
+
+    let mut snap = match summary {
+        Ok(v) if v.get("code").and_then(|x| x.as_i64()).map(|c| c != 0).unwrap_or(false) => {
+            let msg = v.get("message").or_else(|| v.get("msg")).and_then(|x| x.as_str()).unwrap_or("unknown");
+            QuotaSnapshot::default_with_error(format!("额度接口返回错误: {}", msg))
+        }
+        Ok(v) => parse_quota(&v),
+        Err(e) => QuotaSnapshot::default_with_error(e),
+    };
+
+    // 订阅窗口为空（免费账号）或 summary 失败时，用 overview 的赠送额度补上
+    if snap.package_total <= 0.0 && snap.incentive_total <= 0.0 {
+        match fetch_overview(session) {
+            Ok(ov) => {
+                if snap.plan.is_empty() {
+                    snap.plan = ov.plan;
+                }
+                if snap.package_total <= 0.0 {
+                    snap.package_used = ov.package_used;
+                    snap.package_total = ov.package_total;
+                    snap.package_resets_at = ov.package_resets_at;
+                }
+                if snap.incentive_total <= 0.0 {
+                    snap.incentive_used = ov.incentive_used;
+                    snap.incentive_total = ov.incentive_total;
+                    snap.incentive_expires_at = ov.incentive_expires_at;
+                }
+                snap.error = None;
+            }
+            Err(e) => {
+                if snap.error.is_none() {
+                    snap.error = Some(e);
+                }
+            }
+        }
     }
-    Ok(parse_quota(&v))
+
+    if snap.package_total <= 0.0 && snap.incentive_total <= 0.0 {
+        return Err(snap.error.take().unwrap_or_else(|| "额度接口未返回可用数据".into()));
+    }
+    Ok(snap)
+}
+
+impl QuotaSnapshot {
+    fn default_with_error(e: String) -> Self {
+        Self { error: Some(e), ..Default::default() }
+    }
+}
+
+/// 免费账号/赠送额度的真实来源：`subscription/overview?aid=1044603`（POST）。
+/// 金额是带千分位的字符串，多项赠送额度合并成一个可用池（与豆包页面显示一致）。
+fn fetch_overview(session: &Session) -> Result<QuotaSnapshot, String> {
+    let url = format!("{}{}?aid=1044603", CHAT_ORIGIN, OVERVIEW_PATH);
+    let resp = apply_headers(ureq::post(&url), session, true)
+        .timeout(std::time::Duration::from_secs(15))
+        .send_string("{\"product_line\":\"\"}")
+        .map_err(|e| format!("赠送额度请求失败: {}", e))?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| format!("赠送额度响应解析失败: {}", e))?;
+    if v.get("code").and_then(|x| x.as_i64()).map(|c| c != 0).unwrap_or(false) {
+        let msg = v.get("message").or_else(|| v.get("msg")).and_then(|x| x.as_str()).unwrap_or("unknown");
+        return Err(format!("赠送额度接口返回错误: {}", msg));
+    }
+    let mut out = QuotaSnapshot::default();
+    let mut earliest: u64 = 0;
+    if let Some(rows) = v.pointer("/data/incentive_quota_entitlements").and_then(|x| x.as_array()) {
+        for row in rows {
+            let total = num(row.get("total_amount").unwrap_or(&serde_json::Value::Null));
+            let used = num(row.get("used_amount").unwrap_or(&serde_json::Value::Null));
+            if total <= 0.0 {
+                continue;
+            }
+            out.package_total += total;
+            out.package_used += used;
+            let end = row.get("end_time").and_then(|x| x.as_u64()).unwrap_or(0);
+            if end > 0 && (earliest == 0 || end < earliest) {
+                earliest = end;
+            }
+        }
+    }
+    out.package_resets_at = earliest;
+    out.plan = v
+        .pointer("/data/current_subscription/display/short_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok(out)
+}
+
+// ---------------- 签到 ----------------
+
+/// 签到状态（只读，绝不触发领取）。
+pub fn checkin_status(session: &Session) -> Result<serde_json::Value, String> {
+    if !session.has_session() {
+        return Err("缺少 sessionid，请重新登录".into());
+    }
+    let url = build_url(CAMPAIGN_DETAIL_PATH, session);
+    let resp = apply_headers(ureq::post(&url), session, true)
+        .timeout(std::time::Duration::from_secs(15))
+        .send_string(&serde_json::json!({"campaign_group_code": CAMPAIGN_GROUP}).to_string())
+        .map_err(|e| format!("签到状态请求失败: {}", e))?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| format!("签到状态解析失败: {}", e))?;
+    if v.get("code").and_then(|x| x.as_i64()).map(|c| c != 0).unwrap_or(false) {
+        let msg = v.get("message").or_else(|| v.get("msg")).and_then(|x| x.as_str()).unwrap_or("unknown");
+        return Err(format!("签到状态接口返回错误: {}", msg));
+    }
+    Ok(parse_checkin(&v))
+}
+
+/// 从 v3/detail 的活动列表里找 `daily_signin`（也兼容 tasks/campaigns/milestones）。
+fn parse_checkin(v: &serde_json::Value) -> serde_json::Value {
+    let mut found: Option<&serde_json::Value> = None;
+    for key in ["tasks", "campaigns", "milestones"] {
+        if let Some(arr) = v.pointer(&format!("/data/{}", key)).and_then(|x| x.as_array()) {
+            for item in arr {
+                let code = item.get("campaign_code").or_else(|| item.get("campaign_item_code"))
+                    .and_then(|x| x.as_str()).unwrap_or("");
+                let kind = item.get("task_kind").and_then(|x| x.as_str()).unwrap_or("");
+                if code.contains("daily_signin") || kind.contains("checkin") {
+                    found = Some(item);
+                    break;
+                }
+            }
+            if found.is_some() { break; }
+        }
+    }
+    let Some(item) = found else {
+        return serde_json::json!({"supported": false, "reason": "该账号没有每日签到活动（工作版/企业版无此玩法）"});
+    };
+    serde_json::json!({
+        "supported": true,
+        "checkedIn": item.get("checked_in_today").and_then(|x| x.as_bool()).unwrap_or(false),
+        "continuousDays": item.get("continuous_days").and_then(|x| x.as_u64()).unwrap_or(0),
+        "reward": num(item.get("reward_amount").unwrap_or(&serde_json::Value::Null)),
+        "campaignCode": item.get("campaign_code").and_then(|x| x.as_str()).unwrap_or(CAMPAIGN_GROUP),
+    })
+}
+
+/// 领取每日签到。
+///
+/// ⚠️ 这个接口需要活动页 SDK 现场生成的 `a_bogus` / `msToken` 签名；纯 HTTP 直接发
+/// 大概率得到 `710010702`，并有实测指出失败会吃掉当天额度。因此调用方必须先读状态，
+/// 只在未签时尝试一次，绝不循环重试。返回 `needBrowser=true` 时应改在真实页面点按钮。
+pub fn checkin_claim(session: &Session) -> Result<serde_json::Value, String> {
+    if !session.has_session() {
+        return Err("缺少 sessionid，请重新登录".into());
+    }
+    let url = build_url(CHECKIN_PATH, session);
+    let resp = apply_headers(ureq::post(&url), session, true)
+        .timeout(std::time::Duration::from_secs(15))
+        .send_string(&serde_json::json!({"scene": CAMPAIGN_GROUP}).to_string())
+        .map_err(|e| format!("签到请求失败: {}", e))?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| format!("签到响应解析失败: {}", e))?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+    if code == 710010702 {
+        return Ok(serde_json::json!({
+            "ok": false,
+            "needBrowser": true,
+            "message": "签到需要活动页签名，请在弹出的豆包活动页点「立即签到」",
+        }));
+    }
+    if code != 0 {
+        let msg = v.get("message").or_else(|| v.get("msg")).and_then(|x| x.as_str()).unwrap_or("unknown");
+        return Err(format!("签到接口返回错误 {}: {}", code, msg));
+    }
+    let checked = v.pointer("/data/checked_in").and_then(|x| x.as_bool()).unwrap_or(false);
+    Ok(serde_json::json!({
+        "ok": checked,
+        "needBrowser": !checked,
+        "continuousDays": v.pointer("/data/continuous_days").and_then(|x| x.as_u64()).unwrap_or(0),
+        "reward": num(v.pointer("/data/reward_amount").unwrap_or(&serde_json::Value::Null)),
+        "idempotent": v.pointer("/data/idempotent").and_then(|x| x.as_bool()).unwrap_or(false),
+    }))
 }
 
 /// 读取账号昵称，仅用于管理页显示。失败不影响额度与对话。

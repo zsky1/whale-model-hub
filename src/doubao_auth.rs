@@ -380,6 +380,8 @@ pub struct QrLogin {
     probe_at: u64,
     /// 上游确认过的昵称：只有它才能证明真的登录了
     probed_name: Option<String>,
+    /// 最近一次 CDP 取 Cookie 的错误；扫码中途失败不结束会话，便于重试
+    last_error: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -585,6 +587,7 @@ pub fn start_qr_login() -> Result<QrLogin, String> {
         logged_at: 0,
         probe_at: 0,
         probed_name: None,
+        last_error: None,
     })
 }
 
@@ -667,7 +670,18 @@ pub fn poll_qr_login(login: &mut QrLogin) -> Result<Option<Session>, String> {
             login.cookies
         ));
     }
-    let (pairs, ua) = fetch_cookies(login.port)?;
+    let (pairs, ua) = match fetch_cookies(login.port) {
+        Ok(v) => {
+            login.last_error = None;
+            v
+        }
+        Err(e) => {
+            // CDP 连接偶发失败很常见（浏览器刚启动、页面跳转），不要直接结束会话，
+            // 否则页面只看到「登录会话不存在」而不知道真正原因。
+            login.last_error = Some(e);
+            return Ok(None);
+        }
+    };
     let mut session = Session::default();
     session.pairs = pairs;
     session.cookie_header = join_pairs(&session.pairs);
@@ -689,6 +703,9 @@ pub fn poll_qr_login(login: &mut QrLogin) -> Result<Option<Session>, String> {
         login.probe_at = now;
         if let Some(name) = crate::doubao_api::fetch_account_name(&session) {
             login.probed_name = Some(name);
+            login.last_error = None;
+        } else {
+            login.last_error = Some("已抓到 Cookie，但上游还没确认登录；请在弹出的窗口里完成扫码".into());
         }
     }
     let waited = now.saturating_sub(login.logged_at);
@@ -706,6 +723,11 @@ pub fn stop_qr_login(login: &mut QrLogin) {
 /// 扫码期间上游确认到的昵称（用于入池时直接显示，省一次请求）。
 pub fn qr_nickname(login: &QrLogin) -> Option<String> {
     login.probed_name.clone()
+}
+
+/// 最近一次 CDP / 校验错误，供管理页持续显示（不再一闪而过）。
+pub fn qr_error(login: &QrLogin) -> Option<String> {
+    login.last_error.clone()
 }
 
 /// 进行中的扫码登录会话表，供管理页轮询。

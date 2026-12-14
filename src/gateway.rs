@@ -44,7 +44,8 @@ enum PoolGuard<'a> {
 }
 
 fn acquire_pool<'a>(state: &'a Arc<GatewayState>, model: &str) -> PoolGuard<'a> {
-    if model.starts_with(crate::doubao::MODEL_PREFIX) {
+    // 按 Provider 前缀分流；今天只有两个池，未来 qwen/ huawei/ 在这里继续扩展
+    if crate::providers::provider_of(model) == crate::providers::DOUBAO {
         PoolGuard::Doubao(state.doubao.lock().unwrap())
     } else {
         PoolGuard::WorkBuddy(state.pool.lock().unwrap())
@@ -309,9 +310,17 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
     // /v1/models
     if path == "/v1/models" && req.method == "GET" {
         state.limiter.release(est, 0);
-        let data: Vec<serde_json::Value> = model_ids(state).into_iter().map(|id| serde_json::json!({
-            "id": format!("workbuddy/{}", id), "object": "model", "created": 0, "owned_by": "workbuddy",
-        })).collect();
+        // model_ids 已返回带 Provider 前缀的完整名称，这里原样输出；
+        // 旧代码无脑套 workbuddy/，会把 doubao/3 变成 workbuddy/doubao/3。
+        let data: Vec<serde_json::Value> = model_ids(state).into_iter().map(|id| {
+            let owned_by = crate::providers::owned_by(&id);
+            serde_json::json!({
+                "id": id,
+                "object": "model",
+                "created": 0,
+                "owned_by": owned_by,
+            })
+        }).collect();
         return write_json(&mut stream, 200, &serde_json::json!({"object":"list","data":data}));
     }
 
@@ -505,7 +514,11 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
 }
 
 fn model_ids(state: &GatewayState) -> Vec<String> {
-    let mut ids = workbuddy_model_ids(state);
+    // 统一带 Provider 前缀：workbuddy/<id>、doubao/<key>
+    let mut ids: Vec<String> = workbuddy_model_ids(state)
+        .into_iter()
+        .map(|id| crate::providers::public_model_id(crate::providers::WORKBUDDY, &id))
+        .collect();
     ids.extend(doubao_model_ids(state));
     ids
 }
@@ -571,7 +584,8 @@ pub fn run_auto_ops(state: &Arc<GatewayState>, force: bool) -> serde_json::Value
     let want_checkin = settings.accounts.auto_checkin;
     let want_redeem = settings.accounts.auto_redeem;
     let want_lightup = settings.accounts.auto_lightup;
-    if !(want_checkin || want_redeem || want_lightup) {
+    let want_doubao_checkin = settings.doubao.auto_checkin;
+    if !(want_checkin || want_redeem || want_lightup || want_doubao_checkin) {
         return serde_json::json!({"skipped":true,"reason":"未启用任何自动任务"});
     }
     // 只处理入池账号；一次取快照后释放锁，网络请求不持锁
@@ -609,6 +623,55 @@ pub fn run_auto_ops(state: &Arc<GatewayState>, force: bool) -> serde_json::Value
             }
         }
     }
+
+    // 豆包的每日签到与 WorkBuddy 完全独立：先查状态，已签/无活动都不发写请求；
+    // 未签时只尝试一次，需要活动页签名就记为「待手动签到」，绝不循环重试。
+    if want_doubao_checkin {
+        let targets: Vec<(String, String)> = {
+            let pool = state.doubao.lock().unwrap();
+            pool.accounts.iter()
+                .filter(|a| a.logged_in)
+                .map(|a| (a.id.clone(), a.nickname.clone()))
+                .collect()
+        };
+        for (id, nickname) in targets {
+            let Some(session) = crate::doubao_auth::load_session(&id) else { continue };
+            let label = format!("豆包·{}", nickname);
+            let outcome = match crate::doubao_api::checkin_status(&session) {
+                Ok(st) if st.get("checkedIn").and_then(|v| v.as_bool()) == Some(true) => {
+                    Ok(("今日已签到", 0.0))
+                }
+                Ok(st) if st.get("supported").and_then(|v| v.as_bool()) != Some(true) => {
+                    let why = st.get("reason").and_then(|v| v.as_str()).unwrap_or("无签到活动");
+                    Err(why.to_string())
+                }
+                Ok(_) => match crate::doubao_api::checkin_claim(&session) {
+                    Ok(r) if r.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                        Ok(("签到成功", r.get("reward").and_then(|v| v.as_f64()).unwrap_or(0.0)))
+                    }
+                    Ok(r) if r.get("needBrowser").and_then(|v| v.as_bool()) == Some(true) => {
+                        Err("待手动签到：需在豆包活动页点一次「立即签到」".into())
+                    }
+                    Ok(_) => Err("签到未完成".into()),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            match outcome {
+                Ok((msg, reward)) => {
+                    let detail = if reward > 0.0 { format!("{} +{}", msg, reward) } else { msg.to_string() };
+                    store::log_activity(&label, "自动签到", true, &detail);
+                    results.push(serde_json::json!({"account":label,"op":"签到","ok":true,"message":detail}));
+                }
+                Err(e) => {
+                    let d = e.chars().take(160).collect::<String>();
+                    store::log_activity(&label, "自动签到", false, &d);
+                    results.push(serde_json::json!({"account":label,"op":"签到","ok":false,"message":d}));
+                }
+            }
+        }
+    }
+
     let total = results.len();
     let success = results.iter().filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)).count();
     let now = store::now_ms();
@@ -1134,6 +1197,7 @@ mod admin {
             let rec = store::load_auto_ops();
             return write_json(stream, 200, &serde_json::json!({
                 "auto_checkin":s.accounts.auto_checkin,
+                "doubao_auto_checkin":s.doubao.auto_checkin,
                 "auto_redeem":s.accounts.auto_redeem,
                 "auto_lightup":s.accounts.auto_lightup,
                 "last_run_at":rec.get("last_run_at"),
@@ -1294,7 +1358,7 @@ mod admin {
             if let Some(arr) = body.get("options").and_then(|v| v.as_array()) {
                 for item in arr {
                     if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
-                        let bare = id.strip_prefix("workbuddy/").unwrap_or(id);
+                        let bare = crate::providers::bare_id(id);
                         let e = opts.entry(bare.to_string()).or_insert_with(ModelOption::default);
                         if let Some(v) = item.get("enabled").and_then(|x| x.as_bool()) { e.enabled = v; }
                         if let Some(v) = item.get("defaultTier").and_then(|x| x.as_str()) { e.default_tier = v.into(); }
@@ -1520,6 +1584,7 @@ mod admin {
                         state.doubao.lock().unwrap().pool_enabled = v;
                     }
                     if let Some(v) = d.get("gap_ms").and_then(|x| x.as_u64()) { s.doubao.gap_ms = v; }
+                    if let Some(v) = d.get("auto_checkin").and_then(|x| x.as_bool()) { s.doubao.auto_checkin = v; }
                 }
                 let _ = config::save_settings(&s);
             }
@@ -1643,6 +1708,7 @@ mod admin {
                 "accounts": pool.len(),
                 "loggedIn": logged,
                 "poolEnabled": pool.pool_enabled,
+                "autoCheckin": cfg.auto_checkin,
                 "platform": std::env::consts::OS,
                 "supported": true,
                 "seal": if cfg!(windows) { "dpapi" } else { "aes-256-gcm" },
@@ -1677,16 +1743,17 @@ mod admin {
                 let mut all = crate::doubao_auth::logins().lock().unwrap();
                 all.get_mut(&login_id).map(|l| {
                     let r = crate::doubao_auth::poll_qr_login(l);
-                    (r, l.cookies, crate::doubao_auth::qr_nickname(l))
+                    (r, l.cookies, crate::doubao_auth::qr_nickname(l), crate::doubao_auth::qr_error(l))
                 })
             };
-            let Some((result, cookies, nickname)) = polled else {
+            let Some((result, cookies, nickname, qr_err)) = polled else {
                 return write_json(stream, 404, &json_err("登录会话不存在或已结束"));
             };
             match result {
                 Ok(None) => {
                     return write_json(stream, 200, &serde_json::json!({
-                        "ok": true, "pending": true, "cookies": cookies,
+                        "ok": true, "pending": true,
+                        "cookies": cookies, "error": qr_err,
                     }))
                 }
                 Ok(Some(session)) => {
@@ -1808,6 +1875,72 @@ mod admin {
             return write_json(stream, 200, &serde_json::json!({
                 "ok": true, "refreshed": refreshed, "errors": errors,
             }));
+        }
+
+        // 豆包签到状态（只读）。返回 map：accountId -> 状态对象或 error。
+        if path == "/admin/doubao/checkin/status" && req.method == "POST" {
+            let ids: Vec<(String, String)> = {
+                let pool = state.doubao.lock().unwrap();
+                pool.accounts.iter().map(|a| (a.id.clone(), a.nickname.clone())).collect()
+            };
+            let mut rows = serde_json::Map::new();
+            for (id, name) in ids {
+                let v = match crate::doubao_auth::load_session(&id) {
+                    None => serde_json::json!({"error": "会话缺失，请重新登录"}),
+                    Some(s) => match crate::doubao_api::checkin_status(&s) {
+                        Ok(mut st) => { st["nickname"] = serde_json::json!(name); st }
+                        Err(e) => serde_json::json!({"error": e}),
+                    },
+                };
+                rows.insert(id, v);
+            }
+            return write_json(stream, 200, &serde_json::json!({"ok": true, "status": rows}));
+        }
+
+        // 豆包手动签到：先读状态，已签/无活动不写；未签只尝试一次，不循环重试。
+        if path == "/admin/doubao/checkin/claim" && req.method == "POST" {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let ids: Vec<(String, String)> = {
+                let pool = state.doubao.lock().unwrap();
+                let all: Vec<_> = pool.accounts.iter().map(|a| (a.id.clone(), a.nickname.clone())).collect();
+                if id.is_empty() { all } else {
+                    all.into_iter().filter(|(i, _)| i == &id).collect()
+                }
+            };
+            let mut results = Vec::new();
+            for (id, nickname) in ids {
+                let Some(session) = crate::doubao_auth::load_session(&id) else {
+                    results.push(serde_json::json!({"id":id,"ok":false,"message":"会话缺失，请重新登录"}));
+                    continue;
+                };
+                let label = format!("豆包·{}", nickname);
+                match crate::doubao_api::checkin_status(&session) {
+                    Ok(st) if st.get("checkedIn").and_then(|v| v.as_bool()) == Some(true) => {
+                        store::log_activity(&label, "签到", true, "今日已签到");
+                        results.push(serde_json::json!({"id":id,"ok":true,"message":"今日已签到"}));
+                    }
+                    Ok(st) if st.get("supported").and_then(|v| v.as_bool()) != Some(true) => {
+                        let why = st.get("reason").and_then(|v| v.as_str()).unwrap_or("无签到活动");
+                        results.push(serde_json::json!({"id":id,"ok":false,"message":why}));
+                    }
+                    Ok(_) => match crate::doubao_api::checkin_claim(&session) {
+                        Ok(r) => {
+                            let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let msg = if ok {
+                                format!("签到成功，+{}", r.get("reward").and_then(|v| v.as_f64()).unwrap_or(0.0))
+                            } else {
+                                r.get("message").and_then(|v| v.as_str()).unwrap_or("签到未完成").to_string()
+                            };
+                            store::log_activity(&label, "签到", ok, &msg);
+                            results.push(serde_json::json!({"id":id,"ok":ok,"message":msg}));
+                        }
+                        Err(e) => results.push(serde_json::json!({"id":id,"ok":false,"message":e})),
+                    },
+                    Err(e) => results.push(serde_json::json!({"id":id,"ok":false,"message":e})),
+                }
+            }
+            return write_json(stream, 200, &serde_json::json!({"ok": true, "results": results}));
         }
 
         if path == "/admin/doubao/delete" && req.method == "POST" {

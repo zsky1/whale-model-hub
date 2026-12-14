@@ -117,6 +117,9 @@ pub struct DoubaoCfg {
     /// 无入池勾选时是否默认全部账号可用
     #[serde(default)]
     pub pool_enabled: bool,
+    /// 每天自动签到（先查状态，未签才尝试一次；需要活动页签名的账号会记为待手动签到）
+    #[serde(default)]
+    pub auto_checkin: bool,
 }
 
 fn default_doubao_timeout() -> u64 { 300_000 }
@@ -133,6 +136,7 @@ impl Default for DoubaoCfg {
             risk_cooldown_ms: default_doubao_risk_cooldown(),
             quota_ttl_ms: default_doubao_quota_ttl(),
             pool_enabled: true,
+            auto_checkin: false,
         }
     }
 }

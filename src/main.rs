@@ -15,6 +15,7 @@ mod gateway;
 mod logging;
 mod logo_data;
 mod protocols;
+mod providers;
 mod store;
 mod update;
 #[cfg(target_os = "windows")]
