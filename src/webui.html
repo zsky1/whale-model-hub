@@ -35,6 +35,9 @@ th{color:var(--muted);font-weight:500;background:var(--panel2);position:sticky;t
 .pager button:disabled{opacity:.4;cursor:not-allowed}
 .pager button.active{background:var(--accent);border-color:var(--accent);color:#fff}
 tr:hover td{background:rgba(77,141,255,.05)}
+.tip{position:relative;display:inline-block;margin-left:5px;color:var(--muted);cursor:help;font-size:12px;font-weight:400}
+.tipbox{display:none;position:absolute;top:100%;left:0;z-index:50;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:12px;font-weight:400;color:var(--ink);white-space:normal;width:210px;box-shadow:0 8px 24px rgba(0,0,0,.45);line-height:1.55}
+.tip:hover .tipbox,.tip:focus-within .tipbox{display:block}
 .badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px}
 .badge.ok{background:rgba(46,230,168,.15);color:var(--ok)}
 .badge.warn{background:rgba(255,176,32,.15);color:var(--warn)}
@@ -204,7 +207,7 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
   <div class="grid" id="usageStats"></div>
   <div class="card"><h2>密钥用量明细 <button class="mini ghost" onclick="loadKeyUsage()">刷新</button></h2>
     <p class="muted" style="font-size:12px;margin:0 0 12px">每个密钥使用的模型、最近调用时间、Token 量与实际消耗的账号。</p>
-    <table><thead><tr><th>密钥</th><th>模型</th><th>请求</th><th>Token（入/出）</th><th>消耗账号</th><th>最近调用</th></tr></thead><tbody id="keyUsageBody"></tbody></table>
+    <table><thead><tr><th>密钥</th><th>模型</th><th>请求</th><th>Token（入/出）<span class="tip" tabindex="0">ⓘ<span class="tipbox">累计值：该密钥+模型自统计以来的 Token 输入 / 输出总量。</span></span></th><th>消耗账号</th><th>最近调用</th></tr></thead><tbody id="keyUsageBody"></tbody></table>
   </div>
   <div class="card"><h2>按模型汇总</h2>
     <pre id="byModel">—</pre>
@@ -265,7 +268,7 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
     <h2>密钥用量明细</h2>
     <div class="sub" id="kuSub">—</div>
     <div class="stat-row" id="kuStats"></div>
-    <div class="table-scroll"><table><thead><tr><th>时间</th><th>模型</th><th>Token（入/出）</th><th>消耗账号</th><th>首字延迟</th><th>结果</th></tr></thead><tbody id="kuBody"></tbody></table></div>
+    <div class="table-scroll"><table><thead><tr><th>时间</th><th>模型</th><th>Token（入/出）<span class="tip" tabindex="0">ⓘ<span class="tipbox">单次值：这一行代表一次调用，显示的是该次请求实际消耗的输入 / 输出 Token，不是累计值。累计总量见上方统计卡。</span></span></th><th>消耗账号</th><th>首字延迟</th><th>结果</th></tr></thead><tbody id="kuBody"></tbody></table></div>
     <div class="pager" id="kuPager">
       <span class="info" id="kuPageInfo">—</span>
       <button id="kuPrev" onclick="gotoKuPage(_kuPage-1)">上一页</button>
