@@ -16,6 +16,7 @@ mod logging;
 mod logo_data;
 mod protocols;
 mod store;
+mod update;
 #[cfg(target_os = "windows")]
 mod tray_win;
 #[cfg(target_os = "macos")]
@@ -243,6 +244,9 @@ fn main() {
             return;
         }
     };
+
+    // 后台检查更新：启动 20 秒后查一次，之后每 6 小时一次（只写缓存与日志，不自动安装）。
+    update::spawn_auto_check();
 
     // 每日自动运营任务：启动 20 秒后首次执行，之后每分钟检查。
     let auto_state = state.clone();

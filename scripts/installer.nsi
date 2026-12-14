@@ -37,7 +37,9 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 ; 安装前检测运行中的实例，提示先退出（数据目录与 exe 同级，避免占用）
+; 自动更新走 /S 静默安装，此时 updater 已确保旧进程退出，不能再弹窗。
 Function .onInit
+  IfSilent +3
   FindWindow $0 "" "Whale Model Hub"
   StrCmp $0 0 +2
     MessageBox MB_OK|MB_ICONEXCLAMATION "检测到 ${APP_NAME} 正在运行，请先退出程序再安装。"
@@ -56,12 +58,17 @@ Section "Install" SecInstall
   CreateDirectory "$INSTDIR\data\credentials\_trash"
 
   ; 写入默认空配置，确保首次启动有合法文件
-  FileOpen $1 "$INSTDIR\data\api-keys.json" w
-  FileWrite $1 "[]"
-  FileClose $1
-  FileOpen $1 "$INSTDIR\data\account-states.json" w
-  FileWrite $1 "{}"
-  FileClose $1
+  ; 注意：已存在时绝不覆盖——自动更新会复用同一安装目录，覆盖等于清空用户的密钥与账号状态。
+  IfFileExists "$INSTDIR\data\api-keys.json" skip_keys
+    FileOpen $1 "$INSTDIR\data\api-keys.json" w
+    FileWrite $1 "[]"
+    FileClose $1
+  skip_keys:
+  IfFileExists "$INSTDIR\data\account-states.json" skip_states
+    FileOpen $1 "$INSTDIR\data\account-states.json" w
+    FileWrite $1 "{}"
+    FileClose $1
+  skip_states:
 
   ; 快捷方式
   CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0

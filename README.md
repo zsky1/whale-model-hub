@@ -15,17 +15,20 @@
 
 | 平台 | 一键下载 | 说明 |
 |---|---|---|
-| **Windows** | [下载安装器 .exe](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-setup-1.1.0.exe) | 双击安装到 `%LOCALAPPDATA%\WhaleModelHub`，免管理员权限，带桌面/开始菜单快捷方式 |
-| **Linux** | [下载 .tar.gz](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-1.1.0-linux-x86_64.tar.gz) | 解压即用，后台服务运行（无托盘） |
+| **Windows** | [下载安装器 .exe](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-setup-1.2.0.exe) | 双击安装到 `%LOCALAPPDATA%\WhaleModelHub`，免管理员权限，带桌面/开始菜单快捷方式 |
+| **Linux** | [下载 .tar.gz](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-1.2.0-linux-x86_64.tar.gz) | 解压即用，后台服务运行（无托盘） |
 | **macOS** | 暂未提供安装包 | 代码已支持 macOS（含托盘、AES 凭据加密）；本机有 Mac 时按[构建](#构建)自行打包，产物可直接上传到 Release |
 
-> 上表链接固定指向 **v1.1.0** 的文件名。有新版本时文件名中的版本号会变化，请以 [最新版本页面](https://github.com/zsky1/whale-model-hub/releases/latest) 里的实际附件名为准。
+> 上表链接固定指向 **v1.2.0** 的文件名。有新版本时文件名中的版本号会变化，请以 [最新版本页面](https://github.com/zsky1/whale-model-hub/releases/latest) 里的实际附件名为准。
 > macOS 安装包会等有 Mac 机器时手动打包补传，不影响 Windows / Linux 使用。
+
+**装好之后不用再来这里下载**：管理页右上角有「检查更新」，发现新版本可直接在应用内下载安装并自动重启（见[自动更新](#自动更新)）。
 
 ### 所有版本 / 历史版本
 
 - **最新版本页面**：https://github.com/zsky1/whale-model-hub/releases/latest
 - **全部版本列表**：https://github.com/zsky1/whale-model-hub/releases
+- **v1.2.0 版本页**（应用内自动更新）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.2.0
 - **v1.1.0 版本页**（豆包通道 + 三平台）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.1.0
 - **v1.0.0 版本页**（首个版本）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.0.0
 
@@ -71,6 +74,7 @@ Whale Model Hub 把这些差异全部收拢：
 | **渠道兼容** | 自动适配并脱敏各类第三方客户端的 system 提示词，绕过上游渠道校验（`11128` 等），WorkBuddy / Qoder / Trae / DSH 等均可使用 |
 | **深度思考模型** | 正确处理 `reasoning_content`，推理模型的输出不会丢失 |
 | **单实例锁** | 通过独立锁端口防止重复启动，占用时自动顺延端口 |
+| **应用内自动更新** | 后台定时检查 GitHub Release，页面右上角可手动检查；确认后自动下载安装并重启，无需再跑去下载安装包 |
 | **跨平台** | Windows 单 exe + 安装器、Linux 单二进制、macOS 托盘支持；macOS 安装包需在 Mac 上打包（构建脚本已就绪） |
 
 ---
@@ -197,6 +201,29 @@ Whale Model Hub 把这些差异全部收拢：
 | **设置与限流** | 功能开关、限流与冷却策略、局域网访问设置 |
 | **诊断** | 一键体检、清空用量/活动记录等运维操作 |
 | **接入示例** | 各客户端配置样例 |
+| **右上角更新** | 显示当前版本、检查更新、应用内下载安装并自动重启 |
+
+---
+
+## 自动更新
+
+装好一次之后，后续版本不需要再手动下载安装包：
+
+- **自动检查**：服务启动 20 秒后在后台查一次 GitHub Release，之后每 6 小时一次；只写缓存与日志，不会自动安装。
+- **手动检查**：管理页右上角「检查更新」按钮；发现新版本时按钮高亮并显示目标版本号。
+- **更新流程**：弹窗展示 `当前版本 → 最新版本` 与更新说明 → 确认后自动下载（显示进度）→ 安装 → 自动重启 → 页面自动恢复。
+- **已是最新**：直接提示「当前已是最新版本」，不会有任何下载动作。
+
+各平台安装方式：
+
+| 平台 | 更新方式 |
+|---|---|
+| **Windows** | 下载安装器后退出当前进程，静默安装（NSIS `/S`）到程序原目录，再按原启动参数重新拉起；账号与用量数据都在 `data/`，不受影响 |
+| **Linux** | 下载 `.tar.gz` → 解压 → 同目录原子替换可执行文件 → 延迟 2 秒重新启动；安装目录只读时会提示需要更高权限 |
+| **macOS** | 解开 `.app.zip` 后替换整个 `.app` 包并重新打开；若该版本只提供 `.dmg`，会打开镜像提示手动拖拽覆盖 |
+
+> 更新检查走 GitHub 公共 API，网络不通时只会在页面提示失败，不影响网关正常转发。
+> macOS 安装包目前仍需在 Mac 上打包上传，因此该平台的自动更新要等 Release 里存在对应产物才会生效。
 
 ---
 
@@ -267,8 +294,8 @@ cargo build --release
   解压后 `./start.sh` 前台运行，或用 systemd / `nohup` 常驻：
 
 ```bash
-tar -xzf whale-model-hub-1.1.0-linux-x86_64.tar.gz
-cd whale-model-hub-1.1.0-linux-x86_64
+tar -xzf whale-model-hub-1.2.0-linux-x86_64.tar.gz
+cd whale-model-hub-1.2.0-linux-x86_64
 ./start.sh            # 前台；默认管理页 http://127.0.0.1:18901/
 ```
 

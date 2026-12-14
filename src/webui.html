@@ -12,6 +12,20 @@ header{display:flex;align-items:center;gap:12px;padding:16px 24px;background:lin
 header img{width:36px;height:36px;border-radius:10px}
 header h1{font-size:18px;margin:0;font-weight:600;letter-spacing:.5px}
 header .sub{margin-left:auto;font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px}
+.hdr-actions{display:flex;align-items:center;gap:10px}
+.ver{font-size:11px;color:var(--muted);background:var(--panel2);border:1px solid var(--line);padding:3px 9px;border-radius:999px;white-space:nowrap}
+button.upd{position:relative;background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:8px;white-space:nowrap}
+button.upd:hover{border-color:var(--accent);color:var(--accent2)}
+button.upd.hot{background:rgba(77,141,255,.16);border-color:rgba(77,141,255,.6);color:var(--accent2)}
+button.upd.hot::after{content:"";position:absolute;top:-3px;right:-3px;width:8px;height:8px;border-radius:50%;background:var(--warn);box-shadow:0 0 8px var(--warn)}
+.upd-vers{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0 14px}
+.upd-from{color:var(--muted);font-family:monospace;font-size:13px}
+.upd-arrow{color:var(--muted)}
+.upd-to{color:var(--accent2);font-family:monospace;font-size:15px;font-weight:600}
+.upd-notes{max-height:240px;overflow:auto;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:12px;font-size:12px;line-height:1.7;color:var(--ink);white-space:pre-wrap;word-break:break-word;margin:0 0 14px;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+.upd-bar{height:8px;background:var(--panel2);border:1px solid var(--line);border-radius:999px;overflow:hidden;margin-bottom:8px}
+.upd-bar-in{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .3s ease}
+.upd-msg{font-size:12px;color:var(--muted)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
 nav{display:flex;gap:2px;padding:0 20px;background:var(--panel);border-bottom:1px solid var(--line);overflow-x:auto}
 nav button{border:0;background:transparent;color:var(--muted);padding:13px 16px;cursor:pointer;font-size:13px;white-space:nowrap;border-bottom:2px solid transparent}
@@ -99,6 +113,10 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
   <img src="/logo" alt="Whale">
   <h1>Whale 模型网关</h1>
   <span class="sub"><span class="dot"></span><span id="gwStatus">连接中…</span></span>
+  <div class="hdr-actions">
+    <span class="ver" id="verTag">v—</span>
+    <button class="upd" id="updBtn" onclick="onUpdateClick()">检查更新</button>
+  </div>
 </header>
 <nav id="nav">
   <button data-tab="overview" class="active">总览</button>
@@ -383,6 +401,23 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
     </div>
   </div>
 </div>
+
+<div id="updateModal" class="modal-mask">
+  <div class="modal" style="width:min(620px,100%)">
+    <h2>版本更新</h2>
+    <div class="sub" id="updSub">当前版本 —</div>
+    <div class="upd-vers" id="updVersions"></div>
+    <pre class="upd-notes" id="updNotes"></pre>
+    <div id="updProgressWrap" style="display:none">
+      <div class="upd-bar"><div id="updBar" class="upd-bar-in"></div></div>
+      <div class="upd-msg" id="updMsg"></div>
+    </div>
+    <div class="actions">
+      <button class="ghost" id="updLater" onclick="closeUpdateModal()">稍后</button>
+      <button class="primary" id="updGo" onclick="applyUpdate()">立即更新并重启</button>
+    </div>
+  </div>
+</div>
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -394,6 +429,115 @@ const api=async(path,method='GET',body)=>{
 };
 function toast(m){const x=$('#toast');x.textContent=m;x.classList.add('show');setTimeout(()=>x.classList.remove('show'),2500)}
 const fmtTime=ts=>ts?new Date(ts).toLocaleString():'—';
+const fmtBytes=n=>{n=Number(n)||0;if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';return (n/1048576).toFixed(1)+' MB'};
+
+/* ---------------- 在线更新 ---------------- */
+let UPD={info:null,timer:null};
+async function checkUpdate(silent){
+  const btn=$('#updBtn');
+  if(!silent){btn.disabled=true;btn.textContent='检查中…'}
+  let d;
+  try{
+    d=await api('/admin/update/check','POST',{});
+  }catch(e){
+    btn.disabled=false;btn.classList.remove('hot');btn.textContent='检查更新';
+    if(!silent)toast('检查更新失败：'+e.message);
+    return;
+  }
+  btn.disabled=false;
+  if(d.currentVersion)$('#verTag').textContent='v'+d.currentVersion;
+  if(d.error){
+    btn.classList.remove('hot');btn.textContent='检查更新';
+    if(!silent)toast('检查更新失败：'+d.error);
+    return;
+  }
+  UPD.info=d;
+  if(d.hasUpdate){
+    btn.classList.add('hot');
+    btn.textContent='发现 v'+d.latestVersion;
+    if(!silent)showUpdateModal(d);
+  }else{
+    btn.classList.remove('hot');
+    btn.textContent='已是最新';
+    setTimeout(()=>{if(!$('#updateModal').classList.contains('show'))btn.textContent='检查更新'},4000);
+    if(!silent)toast('当前已是最新版本 v'+d.currentVersion);
+  }
+}
+function onUpdateClick(){
+  if(UPD.info&&UPD.info.hasUpdate)return showUpdateModal(UPD.info);
+  checkUpdate(false);
+}
+function showUpdateModal(d){
+  $('#updSub').textContent='当前版本 v'+d.currentVersion;
+  $('#updVersions').innerHTML=`<span class="upd-from">v${esc(d.currentVersion)}</span><span class="upd-arrow">→</span><span class="upd-to">v${esc(d.latestVersion)}</span>`
+    +(d.asset?`<span class="badge ok">${esc(d.asset.name)}</span>`:'<span class="badge warn">本平台无自动安装包</span>');
+  const notes=(d.notes||'').trim();
+  $('#updNotes').textContent=notes||'（该版本没有填写更新说明）';
+  $('#updProgressWrap').style.display='none';
+  $('#updBar').style.width='0%';
+  $('#updMsg').textContent='';
+  const go=$('#updGo');
+  go.style.display=d.autoInstall===false?'none':'';
+  go.disabled=false;go.textContent='立即更新并重启';
+  $('#updLater').textContent='稍后';
+  $('#updateModal').classList.add('show');
+}
+function closeUpdateModal(){$('#updateModal').classList.remove('show')}
+async function applyUpdate(){
+  if(!UPD.info)return;
+  const go=$('#updGo');go.disabled=true;go.textContent='准备中…';
+  let d;
+  try{
+    d=await api('/admin/update/apply','POST',{version:UPD.info.latestVersion});
+  }catch(e){
+    toast('更新启动失败：'+e.message);go.disabled=false;go.textContent='立即更新并重启';return;
+  }
+  if(!d.ok){
+    toast(d.error||'更新启动失败');go.disabled=false;go.textContent='立即更新并重启';return;
+  }
+  $('#updProgressWrap').style.display='block';
+  $('#updLater').textContent='关闭';
+  pollUpdate();
+}
+function pollUpdate(){
+  clearTimeout(UPD.timer);
+  let downSeen=false,tries=0;
+  const tick=async()=>{
+    tries++;
+    try{
+      const r=await fetch('/health',{cache:'no-store'});
+      if(r.ok&&downSeen){location.reload();return}
+    }catch(e){downSeen=true}
+    try{
+      const d=await api('/admin/update/status');
+      const j=d&&d.job;
+      if(j){
+        if(j.status==='downloading'){
+          const pct=j.progress>0?j.progress:'8';
+          $('#updBar').style.width=pct+'%';
+          $('#updMsg').textContent='正在下载 '+(j.progress>0?j.progress.toFixed(0)+'%':'')+(j.total?`（${fmtBytes(j.received)} / ${fmtBytes(j.total)}）`:'');
+          const go=$('#updGo');go.textContent='下载中…';
+        }else if(j.status==='installing'||j.status==='done'){
+          $('#updBar').style.width='100%';
+          $('#updMsg').textContent='正在安装并重启，页面会自动恢复…';
+          $('#updGo').textContent='重启中…';
+        }else if(j.status==='error'){
+          $('#updMsg').textContent='更新失败：'+j.message;
+          $('#updBar').style.width='0%';
+          const go=$('#updGo');go.disabled=false;go.textContent='重试';
+          return;
+        }
+      }
+    }catch(e){downSeen=true}
+    if(tries>120){
+      $('#updMsg').textContent='更新已完成但页面未能自动恢复，请手动刷新或重新打开程序。';
+      return;
+    }
+    UPD.timer=setTimeout(tick,900);
+  };
+  tick();
+}
+setTimeout(()=>checkUpdate(true),1200);
 
 document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#nav button').forEach(x=>x.classList.remove('active'));
@@ -418,6 +562,7 @@ async function loadOverview(){
       ['模型数',d.models],['API 密钥',d.apiKeys],...extra,
     ].map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join('');
     $('#gwStatus').textContent=`● 运行中 · ${d.accounts} WorkBuddy 账号 · v${d.version}`;
+    $('#verTag').textContent='v'+d.version;
     $('#baseUrl').textContent=`http://127.0.0.1:${(d.server||'').split(':').pop()||18900}/v1`;
   }catch(e){$('#gwStatus').textContent='○ 网关未连接';toast('加载失败: '+e.message)}
 }

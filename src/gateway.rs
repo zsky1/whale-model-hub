@@ -1553,6 +1553,35 @@ mod admin {
             }));
         }
 
+        // 在线更新：状态 / 检查 / 下载安装
+        if path == "/admin/update/status" && req.method == "GET" {
+            return write_json(stream, 200, &crate::update::status());
+        }
+        if path == "/admin/update/check" {
+            return write_json(stream, 200, &crate::update::check(true));
+        }
+        if path == "/admin/update/apply" && req.method == "POST" {
+            let body: serde_json::Value =
+                serde_json::from_str(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+            let version = body
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            return match crate::update::apply(&version) {
+                Ok(()) => write_json(
+                    stream,
+                    200,
+                    &serde_json::json!({"ok": true, "job": crate::update::job()}),
+                ),
+                Err(e) => write_json(
+                    stream,
+                    400,
+                    &serde_json::json!({"ok": false, "error": e}),
+                ),
+            };
+        }
+
         write_json(stream, 404, &json_err("unknown admin endpoint"));
     }
 
