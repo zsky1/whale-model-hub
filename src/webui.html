@@ -382,18 +382,30 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
     <h2>豆包扫码登录</h2>
     <div class="sub" id="doubaoLoginSub">正在启动浏览器…</div>
     <div class="status"><span class="spin"></span><span id="doubaoLoginStatus">请在弹出的浏览器里完成扫码或手机号验证</span></div>
-    <p class="hint">登录成功后窗口会自动关闭，会话用本机凭据保护加密保存（Windows DPAPI / macOS·Linux AES-256-GCM）。若未弹出浏览器，请确认已安装 Chrome / Edge / Chromium（或用 WHALE_DOUBAO_CHROME 指定路径），也可改用手动粘贴 Cookie。</p>
+    <p class="hint">会用一个全新的独立浏览器窗口打开豆包（不复用你日常浏览器的登录态），扫码后窗口自动关闭。会话用本机凭据加密保存（Windows DPAPI / macOS·Linux AES-256-GCM）。<br>若窗口没弹出：确认已安装 Chrome / Edge / Chromium，或用环境变量 <code>WHALE_DOUBAO_CHROME</code> 指定浏览器路径；启动日志在 <code>data/doubao/browser.log</code>。</p>
     <div class="actions">
+      <button class="ghost" onclick="switchDoubaoToCookie()">改用手动粘贴</button>
       <button class="ghost" onclick="cancelDoubaoLogin()">取消</button>
     </div>
   </div>
 </div>
 
 <div id="doubaoCookieModal" class="modal-mask">
-  <div class="modal" style="width:min(680px,100%)">
+  <div class="modal" style="width:min(720px,100%)">
     <h2>手动粘贴豆包 Cookie</h2>
-    <div class="sub">从已登录豆包的浏览器开发者工具 → 网络请求里复制 Cookie 请求头</div>
-    <textarea id="doubaoCookie" placeholder="sessionid=...; sessionid_ss=...; sid_tt=...; uid_tt=..." style="width:100%;height:150px;background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px;font-family:monospace;font-size:12px;outline:none"></textarea>
+    <div class="sub">复制一次就能拿到全部凭据：贴整行 <code>cookie:</code> 请求头</div>
+    <ol class="hint" style="line-height:1.85;margin:10px 0 8px 18px;padding:0">
+      <li>用 Chrome / Edge 打开 <b>https://www.doubao.com/chat/</b>，确认已登录（能看到输入框）。</li>
+      <li>按 <b>F12</b> → 顶部选 <b>Network（网络）</b> → 按 <b>F5</b> 刷新 → 点左侧任意一条 <b>www.doubao.com</b> 请求。</li>
+      <li>右侧 <b>Headers</b> → <b>Request Headers</b> → 找到 <b>cookie:</b> 这一行 → 右键 <b>Copy value</b>，整行粘到下面。</li>
+    </ol>
+    <div class="hint" style="margin-bottom:8px">
+      只想复制单个：<b>Application（应用）→ Cookies → https://www.doubao.com</b>，找 <b>sessionid</b> 那一行
+      （Domain 是 <code>.doubao.com</code>、HttpOnly 打勾、有效期到 2027），复制它的 <b>Value</b> 即可——
+      只填 sessionid 也能识别，其余 cookie 有则更好。
+    </div>
+    <textarea id="doubaoCookie" oninput="previewDoubaoCookie()" placeholder="cookie: sessionid=xxxx; sessionid_ss=xxxx; sid_tt=xxxx; uid_tt=xxxx; ...&#10;（也支持只贴 sessionid 的值，或多行 name&#9;value 表格）" style="width:100%;height:140px;background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px;font-family:monospace;font-size:12px;outline:none"></textarea>
+    <div class="hint" id="doubaoCookiePreview" style="margin-top:6px">识别到 0 项</div>
     <div style="margin-top:10px"><input id="doubaoUa" style="width:100%" placeholder="可选：浏览器 User-Agent，留空使用豆包桌面身份"></div>
     <div class="actions">
       <button class="ghost" onclick="closeDoubaoCookie()">取消</button>
@@ -660,36 +672,81 @@ async function pollDoubaoLogin(){
   if(!_dbLoginId) return;
   try{
     const r=await api('/admin/doubao/login/poll','POST',{loginId:_dbLoginId});
-    if(r.pending) return;
+    if(r.pending){
+      if(r.cookies) $('#doubaoLoginSub').textContent=`已从浏览器读到 ${r.cookies} 个 Cookie，等待登录完成…`;
+      return;
+    }
     if(_dbTimer){clearInterval(_dbTimer);_dbTimer=null}
     _dbLoginId=null;
     closeDoubaoLogin();
-    toast('豆包账号已添加');
+    if(r&&r.valid===false){
+      toast('⚠ 扫码完成但校验失败：'+(r.warning||'该会话可能未真正登录，请改用手动粘贴'));
+    }else{
+      toast(`豆包账号已添加（${r&&r.cookieCount?r.cookieCount+' 项 Cookie':''}）`);
+    }
     loadDoubao();
   }catch(e){
     if(_dbTimer){clearInterval(_dbTimer);_dbTimer=null}
     _dbLoginId=null;
     $('#doubaoLoginStatus').textContent='登录未完成：'+e.message;
-    toast('豆包登录失败：'+e.message);
+    toast('⚠ 豆包登录失败：'+e.message);
   }
 }
 function closeDoubaoLogin(){ $('#doubaoLoginModal').style.display='none' }
+function switchDoubaoToCookie(){
+  cancelDoubaoLogin();
+  openDoubaoCookie();
+}
 function cancelDoubaoLogin(){
   if(_dbTimer){clearInterval(_dbTimer);_dbTimer=null}
   if(_dbLoginId){ api('/admin/doubao/login/cancel','POST',{loginId:_dbLoginId}).catch(()=>{}); _dbLoginId=null }
   closeDoubaoLogin();
 }
-function openDoubaoCookie(){ $('#doubaoCookieModal').style.display='flex' }
+// 粘贴时即时预检：让用户知道到底识别到了什么，而不是点保存后才发现不对
+function doubaoParsePreview(raw){
+  const text=raw.replace(/^\s*cookie\s*:/i,'').trim();
+  const names=[];let bare=false;
+  text.split(/[;\n]/).forEach(seg=>{
+    seg=seg.trim().replace(/^["'`]|["'`]$/g,''); if(!seg) return;
+    let k,v;
+    if(seg.includes('\t')){ const p=seg.split('\t'); k=p[0]; v=p[1]||'' }
+    else if(seg.includes('=')){ const i=seg.indexOf('='); k=seg.slice(0,i); v=seg.slice(i+1) }
+    else if(seg.includes(':')){ const i=seg.indexOf(':'); k=seg.slice(0,i); v=seg.slice(i+1) }
+    if(k&&v&&!/\s/.test(k.trim())) names.push(k.trim());
+    else if(!k&&v===undefined) bare=true;
+  });
+  if(!names.length && bare) names.push('sessionid（仅值）');
+  return names;
+}
+function previewDoubaoCookie(){
+  const raw=$('#doubaoCookie').value;
+  const names=doubaoParsePreview(raw);
+  const has=names.some(n=>n.toLowerCase()==='sessionid');
+  const box=$('#doubaoCookiePreview');
+  if(!names.length){ box.textContent='识别到 0 项'; box.style.color=''; return }
+  if(raw.trim()&&!raw.includes('=')&&!raw.includes('\t')){ box.textContent='将按 sessionid 的裸值导入'; box.style.color='var(--warn)'; return }
+  box.textContent=`识别到 ${names.length} 项${has?'，含 sessionid ✓':'，但没找到 sessionid ✗'}`;
+  box.style.color=has?'var(--ok)':'var(--err)';
+}
+function openDoubaoCookie(){ $('#doubaoCookieModal').style.display='flex'; previewDoubaoCookie() }
 function closeDoubaoCookie(){ $('#doubaoCookieModal').style.display='none' }
 async function importDoubaoCookie(btn){
   const cookie=$('#doubaoCookie').value.trim();
   if(!cookie){ toast('请粘贴豆包 Cookie'); return }
   btn.disabled=true;
   try{
-    await api('/admin/doubao/import','POST',{cookie,userAgent:$('#doubaoUa').value.trim()});
+    const r=await api('/admin/doubao/import','POST',{cookie,userAgent:$('#doubaoUa').value.trim()});
     $('#doubaoCookie').value='';$('#doubaoUa').value='';
-    closeDoubaoCookie(); toast('豆包账号已保存'); loadDoubao();
-  }catch(e){ toast(e.message) } finally{ btn.disabled=false }
+    closeDoubaoCookie();
+    if(r&&r.valid===false){
+      toast('⚠ 已保存，但上游校验失败：'+(r.warning||'Cookie 可能未登录或已失效'));
+    }else if(r&&r.missing&&r.missing.length){
+      toast(`豆包账号已保存（${r.cookieCount||0} 项 Cookie）；建议下次整行复制，缺 ${r.missing.join('、')}`);
+    }else{
+      toast(`豆包账号已保存（${r&&r.cookieCount?r.cookieCount+' 项 Cookie':''}）`);
+    }
+    loadDoubao();
+  }catch(e){ toast('⚠ '+e.message) } finally{ btn.disabled=false }
 }
 async function refreshDoubaoQuota(btn){
   btn.disabled=true;

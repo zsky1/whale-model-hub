@@ -351,9 +351,9 @@ pub fn chat_with_failover(
             events.push(format!("账号 {} 需要重新登录", account.nickname));
             continue;
         };
-        if !session.is_complete() {
-            pool.mark_session_dead(&account.id, "核心 Cookie 不完整");
-            events.push(format!("账号 {} Cookie 不完整，需要重新登录", account.nickname));
+        if !session.has_session() {
+            pool.mark_session_dead(&account.id, "缺少 sessionid，Cookie 已失效");
+            events.push(format!("账号 {} 缺少 sessionid，需要重新登录", account.nickname));
             continue;
         }
 

@@ -1586,22 +1586,29 @@ mod admin {
     }
 
     /// 登录成功后写入池：先读额度与昵称，读不到也照常入池（登录态本身有效）。
+    ///
+    /// 返回 `(id, 是否校验通过, 校验失败原因)`。校验只看上游是否认这份 cookie：
+    /// 额度或账号信息任意一个能读到，就算通过。
     fn doubao_upsert(
         pool: &mut crate::doubao::DoubaoPool,
         session: &crate::doubao_auth::Session,
         nickname: Option<String>,
-    ) -> String {
+    ) -> (String, bool, Option<String>) {
         let id = session.account_id();
-        let quota = crate::doubao_api::fetch_quota(session).ok();
+        let quota = crate::doubao_api::fetch_quota(session);
+        let upstream_name = crate::doubao_api::fetch_account_name(session);
+        let quota_err = quota.as_ref().err().cloned();
+        let quota = quota.ok();
+        let ok = quota.is_some() || upstream_name.is_some();
         let name = nickname
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| crate::doubao_api::fetch_account_name(session))
+            .or(upstream_name)
             .unwrap_or_else(|| "豆包账号".to_string());
         let now = store::now_ms();
         let acct = crate::doubao::DoubaoAccount {
             id: id.clone(),
             nickname: name,
-            logged_in: true,
+            logged_in: ok,
             fingerprint: session.fingerprint.clone(),
             plan: quota.as_ref().map(|q| q.plan.clone()).unwrap_or_default(),
             package_used: quota.as_ref().map(|q| q.package_used).unwrap_or(0.0),
@@ -1615,7 +1622,14 @@ mod admin {
             created_at: 0,
         };
         pool.upsert(acct);
-        id
+        if ok {
+            pool.record_success(&id);
+            (id, true, None)
+        } else {
+            let reason = quota_err.unwrap_or_else(|| "上游未识别该会话".to_string());
+            pool.mark_session_dead(&id, &reason);
+            (id, false, Some(reason))
+        }
     }
 
     /// 豆包通道的所有管理接口。与 WorkBuddy 的账号接口没有共享状态。
@@ -1661,13 +1675,20 @@ mod admin {
             }
             let polled = {
                 let mut all = crate::doubao_auth::logins().lock().unwrap();
-                all.get_mut(&login_id).map(crate::doubao_auth::poll_qr_login)
+                all.get_mut(&login_id).map(|l| {
+                    let r = crate::doubao_auth::poll_qr_login(l);
+                    (r, l.cookies, crate::doubao_auth::qr_nickname(l))
+                })
             };
-            let Some(result) = polled else {
+            let Some((result, cookies, nickname)) = polled else {
                 return write_json(stream, 404, &json_err("登录会话不存在或已结束"));
             };
             match result {
-                Ok(None) => return write_json(stream, 200, &serde_json::json!({"ok": true, "pending": true})),
+                Ok(None) => {
+                    return write_json(stream, 200, &serde_json::json!({
+                        "ok": true, "pending": true, "cookies": cookies,
+                    }))
+                }
                 Ok(Some(session)) => {
                     // 扫码完成：先关浏览器，再落盘
                     {
@@ -1680,11 +1701,18 @@ mod admin {
                     if let Err(e) = crate::doubao_auth::save_session(&id, &session) {
                         return write_json(stream, 500, &json_err(&e));
                     }
-                    let id = {
+                    let (id, valid, warning) = {
                         let mut pool = state.doubao.lock().unwrap();
-                        doubao_upsert(&mut pool, &session, None)
+                        doubao_upsert(&mut pool, &session, nickname)
                     };
-                    return write_json(stream, 200, &serde_json::json!({"ok": true, "pending": false, "accountId": id}));
+                    return write_json(stream, 200, &serde_json::json!({
+                        "ok": true,
+                        "pending": false,
+                        "accountId": id,
+                        "valid": valid,
+                        "warning": warning,
+                        "cookieCount": session.pairs.len(),
+                    }));
                 }
                 Err(e) => {
                     let mut all = crate::doubao_auth::logins().lock().unwrap();
@@ -1709,29 +1737,54 @@ mod admin {
         // 手动粘贴 Cookie（扫码不可用时的兜底）
         if path == "/admin/doubao/import" && req.method == "POST" {
             let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
-            let raw = body.get("cookie").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let raw = body
+                .get("cookie")
+                .or_else(|| body.get("cookies"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
             if raw.is_empty() {
                 return write_json(stream, 400, &json_err("请粘贴豆包 Cookie"));
             }
             let mut session = crate::doubao_auth::Session::from_cookie_string(raw);
-            if !session.is_complete() {
-                return write_json(stream, 400, &json_err(
-                    "Cookie 不完整：至少需要 sessionid、sessionid_ss、sid_tt、uid_tt 四项",
-                ));
+            if !session.has_session() {
+                // 说清楚「到底缺什么」，避免用户反复试
+                let found: Vec<&str> = session.pairs.keys().take(6).map(|s| s.as_str()).collect();
+                let msg = if found.is_empty() {
+                    "没有识别出任何 Cookie。请复制整行 `cookie:` 请求头（形如 sessionid=...; ），\
+                     或只复制 sessionid 的值"
+                        .to_string()
+                } else {
+                    format!(
+                        "已识别 {} 项（{}），但没有 sessionid。请到 DevTools → Application → \
+                         Cookies → https://www.doubao.com 找到 sessionid 再复制一次",
+                        session.pairs.len(),
+                        found.join(", ")
+                    )
+                };
+                return write_json(stream, 400, &json_err(&msg));
             }
             if let Some(ua) = body.get("userAgent").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                 session.fingerprint.user_agent = ua.to_string();
             }
             let nickname = body.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let missing = session.missing_preferred();
             let id = session.account_id();
             if let Err(e) = crate::doubao_auth::save_session(&id, &session) {
                 return write_json(stream, 500, &json_err(&e));
             }
-            let id = {
+            let (id, valid, warning) = {
                 let mut pool = state.doubao.lock().unwrap();
                 doubao_upsert(&mut pool, &session, nickname)
             };
-            return write_json(stream, 200, &serde_json::json!({"ok": true, "accountId": id}));
+            return write_json(stream, 200, &serde_json::json!({
+                "ok": true,
+                "accountId": id,
+                "valid": valid,
+                "warning": warning,
+                "cookieCount": session.pairs.len(),
+                "missing": missing,
+            }));
         }
 
         if path == "/admin/doubao/refresh" && req.method == "POST" {

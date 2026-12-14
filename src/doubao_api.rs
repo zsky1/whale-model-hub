@@ -201,8 +201,8 @@ fn parse_quota(v: &serde_json::Value) -> QuotaSnapshot {
 
 /// 读取额度。失败返回 Err，由调用方决定是否展示为「暂时读不到」。
 pub fn fetch_quota(session: &Session) -> Result<QuotaSnapshot, String> {
-    if !session.is_complete() {
-        return Err("会话不完整，请重新登录".into());
+    if !session.has_session() {
+        return Err("缺少 sessionid，请重新登录或重新粘贴 Cookie".into());
     }
     let url = build_url(QUOTA_PATH, session);
     let req = apply_headers(ureq::get(&url), session, false);
@@ -336,7 +336,7 @@ pub fn parse_brief_list(v: &serde_json::Value) -> Vec<DoubaoModel> {
 
 /// 从上游拉模型目录。失败时退回静态目录并标注来源。
 pub fn fetch_catalog(session: &Session) -> Vec<DoubaoModel> {
-    if !session.is_complete() {
+    if !session.has_session() {
         return static_catalog();
     }
     let url = build_url(BRIEF_LIST_PATH, session);

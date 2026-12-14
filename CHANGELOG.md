@@ -6,6 +6,21 @@
 
 ---
 
+## [1.2.2] - 2026-12-14
+
+豆包登录可用性修复：扫码判定、Cookie 解析与失败提示。
+
+### 修复（Fixed）
+
+- **扫码登录不再卡在「等待登录中」**：改为向上游账号接口确认昵称才算登录成功（游客访问也会下发 `sessionid`，旧逻辑要么一直等、要么把游客态当登录）；45 秒仍未被上游确认则放行并在列表里显示真实失败原因
+- **扫码启动更可靠**：浏览器加 `--remote-allow-origins=*`（Chrome 111+ 会拒绝来源不明的 CDP 握手）、独立 `--new-window`，浏览器 stdout/stderr 落盘到 `data/doubao/browser.log` 便于排查
+- **Cookie 不再要求四项齐全**：只认 `sessionid`（`sessionid_ss` / `sid_tt` / `uid_tt` 缺失只提示、不判死），修复「只复制 sessionid 永远提示不完整」
+- **粘贴解析容错**：支持整行 `cookie:` 请求头、DevTools 表格复制出的 `name<TAB>value` 多行文本、`name=value` / `name: value`、以及只贴 `sessionid` 的值；自动剥掉首尾引号与 `Cookie:` 前缀
+- **导入不再「假成功」**：入池前先向上游校验（额度或账号信息任一可读），校验失败会标记「需重新登录」并把上游原因回显到页面，而不是加进去却用不了
+- 前端「手动粘贴 Cookie」补齐复制路径（Network → Request Headers → `cookie:` 整行；或 Application → Cookies → `sessionid`），粘贴时实时显示识别到的项数与是否含 `sessionid`
+
+---
+
 ## [1.2.1] - 2026-12-14
 
 自动更新的补强与真机验证版本。
