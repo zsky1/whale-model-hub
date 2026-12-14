@@ -54,6 +54,9 @@ pub struct ApiKey {
     /// 过期时间戳(ms)，0=永不过期
     #[serde(default)]
     pub expires_at: u64,
+    /// 受保护密钥：禁止删除，界面单独标识（防止误删重要密钥）
+    #[serde(default)]
+    pub protected: bool,
 }
 
 fn default_true() -> bool { true }
@@ -72,6 +75,7 @@ fn parse_legacy_keys(text: &str) -> Vec<ApiKey> {
             enabled: true, rpm_limit: 0, token_quota: 0, tokens_used: 0, requests: 0,
             created_at: v.get("created_at").and_then(|x| x.as_u64()).unwrap_or_else(now_ms),
             last_used_at: 0, expires_at: 0,
+            protected: v.get("protected").and_then(|x| x.as_bool()).unwrap_or(false),
         })
     }).collect()
 }

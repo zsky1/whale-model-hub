@@ -263,6 +263,7 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
       </div>
       <div><div class="muted" style="font-size:12px;margin-bottom:4px">过期时间（留空=永不过期）</div><input id="keExpire" type="datetime-local" style="width:100%"></div>
       <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:8px"><input type="checkbox" id="keEnabled"> 启用该密钥</label>
+      <label style="font-size:12px;display:flex;align-items:center;gap:8px"><input type="checkbox" id="keProtected"> <span>受保护密钥 <span class="muted">（禁止删除，列表中单独标识；取消勾选后可删除）</span></span></label>
     </div>
     <div class="actions">
       <button class="ghost" onclick="closeKeyEdit()">取消</button>
@@ -626,7 +627,7 @@ async function loadKeys(){
     const d=await api('/admin/keys');
     _keysCache=d.keys||[];
     $('#keysBody').innerHTML=_keysCache.map(k=>`<tr>
-      <td>${esc(k.name)}</td><td class="mono">${esc(k.fingerprint)}</td>
+      <td>${esc(k.name)}${k.protected?' <span class="badge warn" title="受保护密钥：禁止删除">受保护</span>':''}</td><td class="mono">${esc(k.fingerprint)}</td>
       <td><span class="badge ${k.enabled?'ok':'err'}">${k.enabled?'启用':'停用'}</span></td>
       <td>${k.requests}</td><td>${k.tokensUsed}</td>
       <td class="mono">${k.rpmLimit||'∞'} / ${k.tokenQuota||'∞'}</td>
@@ -634,7 +635,7 @@ async function loadKeys(){
       <td><button class="mini ghost" onclick="showKeyUsage('${esc(k.id)}')">明细</button>
           <button class="mini" onclick="editKey('${esc(k.id)}')">修改</button>
           <button class="mini ghost" onclick="toggleKey('${esc(k.id)}',${!k.enabled})">${k.enabled?'停用':'启用'}</button>
-          <button class="mini ghost" onclick="delKey('${esc(k.id)}')">删除</button></td></tr>`).join('')||'<tr><td colspan="8" class="muted">暂无密钥</td></tr>';
+          ${k.protected?'<button class="mini ghost" disabled title="受保护密钥不可删除">删除</button>':`<button class="mini ghost" onclick="delKey('${esc(k.id)}')">删除</button>`}</td></tr>`).join('')||'<tr><td colspan="8" class="muted">暂无密钥</td></tr>';
   }catch(e){toast('加载失败: '+e.message)}
 }
 async function showKeyUsage(id){
@@ -669,6 +670,7 @@ async function editKey(id){
     $('#keQuota').value=k.tokenQuota||0;
     $('#keExpire').value=toLocalDT(k.expiresAt);
     $('#keEnabled').checked=!!k.enabled;
+    $('#keProtected').checked=!!k.protected;
     $('#keyEditModal').classList.add('show');
   }catch(e){toast('加载失败: '+e.message)}
 }
@@ -683,6 +685,7 @@ async function saveKeyEdit(){
     tokenQuota:parseInt($('#keQuota').value)||0,
     expiresAt:exp?new Date(exp).getTime():0,
     enabled:$('#keEnabled').checked,
+    protected:$('#keProtected').checked,
   };
   try{
     await api('/admin/keys','PUT',body);

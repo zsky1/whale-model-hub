@@ -1109,7 +1109,7 @@ mod admin {
                 "id":k.id,"name":k.name,"fingerprint":k.fingerprint,"enabled":k.enabled,
                 "rpmLimit":k.rpm_limit,"tokenQuota":k.token_quota,"tokensUsed":k.tokens_used,
                 "requests":k.requests,"createdAt":k.created_at,"lastUsedAt":k.last_used_at,
-                "expiresAt":k.expires_at,
+                "expiresAt":k.expires_at,"protected":k.protected,
             })).collect();
             return write_json(stream, 200, &serde_json::json!({"keys":list}));
         }
@@ -1127,6 +1127,7 @@ mod admin {
                 token_quota: body.get("tokenQuota").and_then(|v| v.as_u64()).unwrap_or(0),
                 tokens_used: 0, requests: 0, created_at: store::now_ms(), last_used_at: 0,
                 expires_at: body.get("expiresAt").and_then(|v| v.as_u64()).unwrap_or(0),
+                protected: body.get("protected").and_then(|v| v.as_bool()).unwrap_or(false),
             };
             keys.push(rec.clone());
             match store::save_keys(&keys) {
@@ -1145,6 +1146,7 @@ mod admin {
                 if let Some(v) = body.get("rpmLimit").and_then(|x| x.as_u64()) { k.rpm_limit = v; }
                 if let Some(v) = body.get("tokenQuota").and_then(|x| x.as_u64()) { k.token_quota = v; }
                 if let Some(v) = body.get("expiresAt").and_then(|x| x.as_u64()) { k.expires_at = v; }
+                if let Some(v) = body.get("protected").and_then(|x| x.as_bool()) { k.protected = v; }
                 let _ = store::save_keys(&keys);
                 return write_json(stream, 200, &serde_json::json!({"ok":true}));
             }
@@ -1152,7 +1154,13 @@ mod admin {
         }
         if path == "/admin/keys" && req.method == "DELETE" {
             let id = query.split('&').find_map(|kv| kv.strip_prefix("id=")).unwrap_or("");
-            let keys: Vec<ApiKey> = store::load_keys().into_iter().filter(|k| k.id != id).collect();
+            let all = store::load_keys();
+            if let Some(target) = all.iter().find(|k| k.id == id) {
+                if target.protected {
+                    return write_json(stream, 403, &json_err("该密钥受保护，禁止删除。请先在编辑中取消保护。"));
+                }
+            }
+            let keys: Vec<ApiKey> = all.into_iter().filter(|k| k.id != id).collect();
             let _ = store::save_keys(&keys);
             return write_json(stream, 200, &serde_json::json!({"ok":true}));
         }
