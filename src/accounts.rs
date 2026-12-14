@@ -37,6 +37,8 @@ struct VaultDoc {
 #[derive(Debug, Clone)]
 pub struct Account {
     pub id: String,
+    /// 所属通道：workbuddy / doubao。旧数据默认 workbuddy。
+    pub provider: String,
     pub region: String,
     pub access_token: String,
     pub refresh_token: String,
@@ -58,6 +60,8 @@ pub struct Account {
 pub struct AccountView {
     pub id: String,
     pub nickname: String,
+    /// 通道标识，管理页据此分组
+    pub provider: String,
     pub region: String,
     pub usable: bool,
     pub cooldown_until: Option<String>,
@@ -319,6 +323,7 @@ impl AccountPool {
                     else { doc.account.uin.clone() };
                 accounts.push(Account {
                     id: if doc.account_id.is_empty() { name.trim_end_matches(".json").into() } else { doc.account_id },
+                    provider: "workbuddy".into(),
                     region: region.clone(),
                     access_token: doc.auth.access_token,
                     refresh_token: doc.auth.refresh_token,
@@ -515,7 +520,7 @@ impl AccountPool {
             } else { None };
             let last_ok = s.map_or(0, |x| x.last_success.max(x.last_checked));
             AccountView {
-                id: a.id.clone(), nickname: a.nickname.clone(), region: a.region.clone(),
+                id: a.id.clone(), nickname: a.nickname.clone(), provider: a.provider.clone(), region: a.region.clone(),
                 usable: cool <= now && !bench,
                 cooldown_until: if limiting {
                     Some(chrono::DateTime::from_timestamp_millis(cool as i64).map(|d| d.to_rfc3339()).unwrap_or_default())

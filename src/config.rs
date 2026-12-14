@@ -95,6 +95,48 @@ pub struct FeaturesCfg {
     pub usage_identity: bool,
 }
 
+/// 豆包通道配置。与 WorkBuddy 的 upstream / accounts 完全分开，
+/// 改豆包的请求间隔、超时不会影响 WorkBuddy 的换号节奏。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoubaoCfg {
+    /// 通道开关：关闭后模型目录不出现 doubao/*，请求直接 404
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 单次请求超时
+    #[serde(default = "default_doubao_timeout")]
+    pub request_timeout_ms: u64,
+    /// 两次上游请求之间的最小间隔（豆包对自动化很敏感，串行 + 间隔是硬要求）
+    #[serde(default = "default_doubao_gap")]
+    pub gap_ms: u64,
+    /// 触发风控（710022004）后的账号冷却时长
+    #[serde(default = "default_doubao_risk_cooldown")]
+    pub risk_cooldown_ms: u64,
+    /// 额度查询缓存时长
+    #[serde(default = "default_doubao_quota_ttl")]
+    pub quota_ttl_ms: u64,
+    /// 无入池勾选时是否默认全部账号可用
+    #[serde(default)]
+    pub pool_enabled: bool,
+}
+
+fn default_doubao_timeout() -> u64 { 300_000 }
+fn default_doubao_gap() -> u64 { 2_000 }
+fn default_doubao_risk_cooldown() -> u64 { 3_600_000 }
+fn default_doubao_quota_ttl() -> u64 { 300_000 }
+
+impl Default for DoubaoCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            request_timeout_ms: default_doubao_timeout(),
+            gap_ms: default_doubao_gap(),
+            risk_cooldown_ms: default_doubao_risk_cooldown(),
+            quota_ttl_ms: default_doubao_quota_ttl(),
+            pool_enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub version: u32,
@@ -106,6 +148,9 @@ pub struct Settings {
     pub limits: LimitsCfg,
     #[serde(default)]
     pub features: FeaturesCfg,
+    /// 豆包通道（第二套账号体系）。旧 settings.json 缺这段时用默认值。
+    #[serde(default)]
+    pub doubao: DoubaoCfg,
 }
 
 fn default_true() -> bool { true }
@@ -134,6 +179,7 @@ impl Default for Settings {
                 image_gen: false, video_gen: false, web_search: false,
                 cli_bridge: false, usage_identity: false,
             },
+            doubao: DoubaoCfg::default(),
         }
     }
 }
@@ -212,9 +258,33 @@ pub fn credentials_trash_dir(region: &str) -> PathBuf {
     let _ = fs::create_dir_all(&p);
     p
 }
+// ---------------- 豆包通道独立目录 ----------------
+// 与 WorkBuddy 的 credentials/ 完全分开：换通道、删通道互不影响。
+
+/// 豆包通道数据目录：data/doubao/
+pub fn doubao_dir() -> PathBuf {
+    let p = home().join("doubao");
+    let _ = fs::create_dir_all(&p);
+    p
+}
+
+/// 豆包账号列表（不含凭据本体）
+pub fn doubao_accounts_path() -> PathBuf { doubao_dir().join("accounts.json") }
+
+/// 豆包账号运行时状态（冷却 / 最近错误）
+pub fn doubao_states_path() -> PathBuf { doubao_dir().join("states.json") }
+
+/// 单个账号的密封凭据（DPAPI，Windows）
+pub fn doubao_session_path(id: &str) -> PathBuf {
+    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    doubao_dir().join("sessions").join(format!("{}.bin", if safe.is_empty() { "default" } else { &safe }))
+}
+
+/// 豆包模型目录缓存
+pub fn doubao_catalog_path() -> PathBuf { doubao_dir().join("catalog.json") }
+
 /// 单实例 pid 文件：放在 exe 同级目录，与 data-dir 无关，供新 exe 关停旧实例。
-pub fn pid_path() -> PathBuf {
-    std::env::current_exe()
+pub fn pid_path() -> PathBuf {    std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(".whale.pid")))
         .unwrap_or_else(|| PathBuf::from(".whale.pid"))

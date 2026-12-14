@@ -61,6 +61,8 @@ pub struct ApiKey {
 
 fn default_true() -> bool { true }
 
+fn default_provider() -> String { "workbuddy".into() }
+
 fn parse_legacy_keys(text: &str) -> Vec<ApiKey> {
     let vals: Vec<serde_json::Value> = serde_json::from_str(text).unwrap_or_default();
     vals.into_iter().filter_map(|v| {
@@ -192,6 +194,9 @@ pub fn trim_usage(keep: usize) {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogModel {
     pub id: String,
+    /// 所属通道：workbuddy / doubao。旧 catalog.json 缺字段时默认 workbuddy。
+    #[serde(default = "default_provider")]
+    pub provider: String,
     /// 积分倍率（0=免费）
     #[serde(default)]
     pub credit_multiplier: f64,

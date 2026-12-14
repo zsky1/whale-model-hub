@@ -27,6 +27,8 @@ use std::time::Duration;
 pub struct GatewayState {
     pub settings: Mutex<Settings>,
     pub pool: Mutex<AccountPool>,
+    /// 豆包通道账号池。与 WorkBuddy 的 pool 完全独立，互不加锁影响。
+    pub doubao: Mutex<crate::doubao::DoubaoPool>,
     pub running: Mutex<bool>,
     pub limiter: Arc<RateLimiter>,
     pub refresh_seq: Mutex<u64>,
@@ -1542,7 +1544,7 @@ mod catalog {
                     .cloned().collect()).unwrap_or_default();
             let disabled_mm = m.get("disabledMultimodal").and_then(|x| x.as_bool()).unwrap_or(false);
             CatalogModel {
-                id, credit_multiplier: mult,
+                id, provider: "workbuddy".into(), credit_multiplier: mult,
                 supports_images: !disabled_mm && m.get("supportsImages").and_then(|x| x.as_bool()).unwrap_or(false),
                 tiers, promos, region: String::new(),
             }

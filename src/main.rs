@@ -4,6 +4,7 @@
 
 mod accounts;
 mod config;
+mod doubao;
 mod gateway;
 mod logging;
 mod logo_data;
@@ -215,9 +216,13 @@ fn main() {
     let limiter = Arc::new(store::RateLimiter::new(
         settings.limits.rpm, settings.limits.tpm, settings.limits.concurrency,
     ));
+    // 豆包通道独立加载，失败不影响主通道启动。
+    let mut doubao_pool = doubao::DoubaoPool::load();
+    doubao_pool.pool_enabled = settings.doubao.pool_enabled;
     let state = Arc::new(GatewayState {
         settings: std::sync::Mutex::new(settings),
         pool: std::sync::Mutex::new(pool),
+        doubao: std::sync::Mutex::new(doubao_pool),
         running: std::sync::Mutex::new(false),
         limiter,
         refresh_seq: std::sync::Mutex::new(0),
