@@ -1,11 +1,44 @@
-# Whale Model Hub（鲸鱼模型网关）
+<div align="center">
 
-一个**独立的、通用的大模型 API 中转网关**。它把你手上已有的多个大模型账号（如 WorkBuddy 等）统一管理起来，对外暴露成一套标准 API，让几乎任何 AI 客户端都能直接调用。
+# Whale Model Hub
 
-- 单个可执行文件，免安装、开箱即用
-- Windows / macOS 有托盘（菜单栏）常驻，Linux 后台运行
-- 兼容 OpenAI Chat、Anthropic Messages、OpenAI Responses 三大主流协议
-- 真实的账号余额、用量统计、模型列表——所有数据来自上游实时查询，不写死
+**一个用 Rust 打造的本地优先、开箱即用的通用大模型 API 网关**
+
+[![Release](https://img.shields.io/github/v/release/zsky1/whale-model-hub?color=blue&label=version)](https://github.com/zsky1/whale-model-hub/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/zsky1/whale-model-hub/releases)
+[![Protocols](https://img.shields.io/badge/protocol-OpenAI%20%7C%20Anthropic-orange.svg)](#主要特性)
+[![Language](https://img.shields.io/badge/built%20with-Rust-dea584.svg)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/license-personal-green.svg)](#许可)
+
+</div>
+
+---
+
+Whale Model Hub 是一个**独立的、通用的大模型 API 中转网关**。它把你手上已有的多个大模型账号（WorkBuddy、豆包等）统一管理起来，对外暴露成一套标准 API，让几乎任何 AI 客户端都能直接调用。
+
+- **单文件、零依赖**：一个可执行文件，免安装、开箱即用，无需 Python / Node / Docker 环境
+- **三平台一致体验**：Windows / macOS 有托盘（菜单栏）常驻，Linux 后台运行
+- **三协议统一**：兼容 OpenAI Chat、Anthropic Messages、OpenAI Responses 三大主流协议
+- **数据真实可溯**：余额、用量、模型列表均来自上游实时查询，不写死、不伪造
+
+> 如果你的多个 AI 账号散落各处、客户端各接一套、额度用完还要手动换号——这个网关把这一切收拢成**一个地址、一把密钥**。
+
+---
+
+## 目录
+
+- [下载安装](#下载安装)
+- [它是干什么的](#它是干什么的)
+- [快速上手](#快速上手)
+- [豆包通道（双账号池）](#豆包通道双账号池)
+- [管理页功能](#管理页功能)
+- [自动更新](#自动更新)
+- [数据存储](#数据存储)
+- [构建](#构建)
+- [版本发布流程](#版本发布流程)
+- [安全提示](#安全提示)
+- [支持项目](#支持项目)
+- [许可](#许可)
 
 ---
 
