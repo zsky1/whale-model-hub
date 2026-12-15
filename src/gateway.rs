@@ -32,41 +32,89 @@ pub struct GatewayState {
     pub running: Mutex<bool>,
     pub limiter: Arc<RateLimiter>,
     pub refresh_seq: Mutex<u64>,
+    /// 无锁轮询游标：并发请求从这里取递增序号，对候选账号数取模，
+    /// 让不同请求分散到不同账号，避免全部撞在积分最高的那一个上。
+    pub rr_cursor: std::sync::atomic::AtomicUsize,
 }
 
-/// 按模型名决定这次请求使用哪个通道的账号池。
+/// 按模型名决定这次请求使用哪个通道，并在短锁内取出账号快照。
 ///
-/// 只在这里做一次判断：一旦锁定通道，换号也只在该通道内进行，
-/// 绝不跨池重试——两边的模型不通用，跨池只会白白消耗额度。
-enum PoolGuard<'a> {
-    WorkBuddy(std::sync::MutexGuard<'a, AccountPool>),
-    Doubao(std::sync::MutexGuard<'a, crate::doubao::DoubaoPool>),
+/// 关键：这里拿到 Vec<Account> 快照后锁就释放了，后续网络 IO 全程不持锁，
+/// 多个请求得以真正并行；状态变更在 route_chat 结束时用短锁回写。
+/// 一旦锁定通道，换号也只在该通道内进行，绝不跨池重试。
+enum PoolSnapshot {
+    WorkBuddy(Vec<crate::accounts::Account>),
+    Doubao(Vec<crate::doubao::DoubaoAccount>),
 }
 
-fn acquire_pool<'a>(state: &'a Arc<GatewayState>, model: &str) -> PoolGuard<'a> {
+fn acquire_snapshot(state: &Arc<GatewayState>, model: &str) -> PoolSnapshot {
+    use std::sync::atomic::Ordering;
+    // 全局递增序号：各请求取到不同的值，用于分散到不同账号
+    let seq = state.rr_cursor.fetch_add(1, Ordering::Relaxed);
     // 按 Provider 前缀分流；今天只有两个池，未来 qwen/ huawei/ 在这里继续扩展
     if crate::providers::provider_of(model) == crate::providers::DOUBAO {
-        PoolGuard::Doubao(state.doubao.lock().unwrap())
+        let mut candidates = state.doubao.lock().unwrap().ranked();
+        rotate_candidates(&mut candidates, seq);
+        PoolSnapshot::Doubao(candidates)
     } else {
-        PoolGuard::WorkBuddy(state.pool.lock().unwrap())
+        // pick_candidates 内部只读，锁在 clone 出快照后立即释放
+        let mut candidates = {
+            let pool = state.pool.lock().unwrap();
+            crate::upstream::pick_candidates(&pool)
+        };
+        rotate_candidates(&mut candidates, seq);
+        PoolSnapshot::WorkBuddy(candidates)
     }
+}
+
+/// 按序号旋转候选列表起点：并发请求轮流以不同账号为首选，实现"各用各个"。
+/// 不改变相对优先级顺序，只是换起点；只有一个账号时等价于不旋转。
+fn rotate_candidates<T>(list: &mut Vec<T>, seq: usize) {
+    let n = list.len();
+    if n <= 1 { return; }
+    let start = seq % n;
+    list.rotate_left(start);
 }
 
 /// 统一的两通道对话入口。返回的 body 一律是标准 OpenAI SSE，
 /// 所以上层三种协议的转换逻辑不需要知道请求最终走了哪条通道。
 fn route_chat(
-    pool: &mut PoolGuard<'_>,
+    state: &Arc<GatewayState>,
+    snapshot: PoolSnapshot,
     body_json: &str,
     settings: &Settings,
     stream_out: Option<&mut crate::upstream::ChunkSink<'_>>,
 ) -> Result<crate::upstream::ChatResult, String> {
-    match pool {
-        PoolGuard::WorkBuddy(p) => crate::upstream::chat_with_failover(&mut **p, body_json, settings, stream_out),
-        PoolGuard::Doubao(p) => {
+    match snapshot {
+        PoolSnapshot::WorkBuddy(candidates) => {
+            let result = crate::upstream::chat_with_failover_snapshot(
+                candidates, body_json, settings, stream_out,
+                &mut |ev| {
+                    // 短锁回写：仅更新内存状态 + 落盘，不覆盖网络 IO
+                    let mut pool = state.pool.lock().unwrap();
+                    match ev {
+                        crate::upstream::AccountReport::Success(id) => pool.record_success(&id),
+                        crate::upstream::AccountReport::Failure(id, kind, reset) => pool.record_failure(&id, kind, reset),
+                    }
+                },
+            );
+            result
+        }
+        PoolSnapshot::Doubao(candidates) => {
             if !settings.doubao.enabled {
                 return Err("豆包通道已在设置中关闭".into());
             }
-            crate::doubao_chat::chat_with_failover(&mut **p, body_json, settings, stream_out).map(|r| {
+            crate::doubao_chat::chat_with_failover_snapshot(
+                candidates, body_json, settings, stream_out,
+                &mut |ev| {
+                    let mut pool = state.doubao.lock().unwrap();
+                    match ev {
+                        crate::doubao_chat::DoubaoReport::Success(id) => pool.record_success(&id),
+                        crate::doubao_chat::DoubaoReport::Failure(id, msg, ms) => pool.record_failure(&id, &msg, ms),
+                        crate::doubao_chat::DoubaoReport::SessionDead(id, reason) => pool.mark_session_dead(&id, &reason),
+                    }
+                },
+            ).map(|r| {
                 crate::upstream::ChatResult {
                     body: r.body,
                     events: r.events,
@@ -328,23 +376,30 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
     if path.starts_with("/v1/images") && req.method == "POST" {
         let enabled = settings.features.image_gen;
         if !enabled { state.limiter.release(est, 0); return write_json(&mut stream, 403, &json_err("image generation disabled")); }
-        let mut pool = state.pool.lock().unwrap();
-        let r = upstream::image_generate(&mut pool, &req.body, &settings);
-        drop(pool); state.limiter.release(est, 0);
+        let account = { state.pool.lock().unwrap().ranked().into_iter().next() };
+        let r = match account {
+            Some(a) => upstream::image_generate_snapshot(a, &req.body, &settings),
+            None => Err("没有可用账号".to_string()),
+        };
+        state.limiter.release(est, 0);
         return match r { Ok(b) => write_response(&mut stream, 200, "application/json", &b, ""), Err(e) => write_json(&mut stream, 502, &json_err(&e)) };
     }
     if path.starts_with("/v1/videos") && req.method == "POST" {
         let enabled = settings.features.video_gen;
         if !enabled { state.limiter.release(est, 0); return write_json(&mut stream, 403, &json_err("video generation disabled")); }
         let submit = path.ends_with("/tasks");
-        let mut pool = state.pool.lock().unwrap();
-        let r = if submit {
-            let tid = serde_json::from_str::<serde_json::Value>(&req.body).ok()
-                .and_then(|v| v.get("task_id").and_then(|t| t.as_str()).map(|s| s.to_string()))
-                .ok_or_else(|| "missing task_id".to_string());
-            match tid { Ok(id) => upstream::video_poll(&mut pool, &id, &settings), Err(e) => Err(e) }
-        } else { upstream::video_submit(&mut pool, &req.body, &settings) };
-        drop(pool); state.limiter.release(est, 0);
+        let account = { state.pool.lock().unwrap().ranked().into_iter().next() };
+        let r = match account {
+            Some(a) if submit => {
+                let tid = serde_json::from_str::<serde_json::Value>(&req.body).ok()
+                    .and_then(|v| v.get("task_id").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                    .ok_or_else(|| "missing task_id".to_string());
+                match tid { Ok(id) => upstream::video_poll_snapshot(a, &id, &settings), Err(e) => Err(e) }
+            }
+            Some(a) => upstream::video_submit_snapshot(a, &req.body, &settings),
+            None => Err("没有可用账号".to_string()),
+        };
+        state.limiter.release(est, 0);
         return match r { Ok(b) => write_response(&mut stream, 200, "application/json", &b, ""), Err(e) => write_json(&mut stream, 502, &json_err(&e)) };
     }
 
@@ -378,16 +433,15 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
     let body_json = v.to_string();
 
     // 流式：先写 SSE 头，用闭包逐块转换（Responses 增量流式；Anthropic 全量转换故缓冲）
-    // 按模型名选择通道；豆包请求不会触碰 WorkBuddy 的账号池
-    let mut pool = acquire_pool(state, &model);
+    // 按模型名选择通道并取账号快照；豆包请求不会触碰 WorkBuddy 的账号池
     if want_stream {
         // Anthropic/Responses 的转换需要看完整帧边界，用缓冲；Chat 直接真流式转发
         if proto == Protocol::Chat {
             upstream::write_sse_headers(&mut stream);
             let mut sink = |chunk: &[u8]| { let _ = stream.write_all(chunk); let _ = stream.flush(); };
-            let result = route_chat(&mut pool, &body_json, &settings, Some(&mut sink));
+            let snapshot = acquire_snapshot(state, &model);
+            let result = route_chat(state, snapshot, &body_json, &settings, Some(&mut sink));
             drop(sink); // 释放对 stream 的可变借用，错误帧才能再次写 stream
-            drop(pool);
             let (tokens, ev) = match &result {
                 Ok(r) => (estimate_tokens(&r.body), UsageEvent {
                     at: store::now_ms(), path: path.clone(), model: model.clone(), key_id: key.id.clone(),
@@ -420,12 +474,12 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
                 let out = sink_conv.lock().unwrap().push(chunk);
                 if !out.is_empty() { let _ = stream.write_all(&out); let _ = stream.flush(); }
             };
-            let result = route_chat(&mut pool, &body_json, &settings, Some(&mut sink));
+            let snapshot = acquire_snapshot(state, &model);
+            let result = route_chat(state, snapshot, &body_json, &settings, Some(&mut sink));
             drop(sink);
             // 流结束：补发残留帧与 completed
             let tail = converter.lock().unwrap().finish();
             if !tail.is_empty() { let _ = stream.write_all(&tail); let _ = stream.flush(); }
-            drop(pool);
             let (tokens, ev) = match &result {
                 Ok(r) => (estimate_tokens(&r.body), UsageEvent {
                     at: store::now_ms(), path: path.clone(), model: model.clone(), key_id: key.id.clone(),
@@ -448,8 +502,8 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
             return;
         }
         // Anthropic：仍需缓冲后整体转换
-        let result = route_chat(&mut pool, &body_json, &settings, None);
-        drop(pool);
+        let snapshot = acquire_snapshot(state, &model);
+        let result = route_chat(state, snapshot, &body_json, &settings, None);
         match result {
             Ok(r) => {
                 let out = if proto == Protocol::Anthropic { protocols::openai_to_anthropic_sse(&r.body) }
@@ -480,8 +534,8 @@ fn handle_client(mut stream: TcpStream, state: &Arc<GatewayState>, kind: Listene
     }
 
     // 非流式：缓冲上游 SSE，转成 JSON
-    let result = route_chat(&mut pool, &body_json, &settings, None);
-    drop(pool);
+    let snapshot = acquire_snapshot(state, &model);
+    let result = route_chat(state, snapshot, &body_json, &settings, None);
     match result {
         Ok(r) => {
             let out = match proto {

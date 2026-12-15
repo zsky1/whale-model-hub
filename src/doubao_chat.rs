@@ -315,12 +315,21 @@ fn sse_chunk(id: &str, model: &str, created: u64, delta: &Value, finish: Option<
     format!("data: {}\n\n", payload)
 }
 
-/// 豆包对话主入口：带换号、输出 OpenAI SSE。
-pub fn chat_with_failover(
-    pool: &mut DoubaoPool,
+/// 豆包账号状态回写事件。IO 在锁外完成后，由调用方在短锁内应用。
+pub enum DoubaoReport {
+    Success(String),
+    Failure(String, String, u64),
+    SessionDead(String, String),
+}
+
+/// 豆包对话主入口（无锁快照版）：候选账号由调用方在短锁内 clone，
+/// 本函数全程不碰账号池锁，网络 IO 完成后通过 report 回写状态。
+pub fn chat_with_failover_snapshot(
+    candidates: Vec<crate::doubao::DoubaoAccount>,
     body_json: &str,
     settings: &Settings,
     mut stream_out: Option<&mut crate::upstream::ChunkSink<'_>>,
+    report: &mut dyn FnMut(DoubaoReport),
 ) -> Result<DoubaoChatResult, String> {
     let v: Value = serde_json::from_str(body_json).map_err(|_| "invalid json")?;
     let public_model = v.get("model").and_then(|x| x.as_str()).unwrap_or("");
@@ -334,7 +343,6 @@ pub fn chat_with_failover(
     }
     let reasoning = v.get("reasoning_effort").and_then(|x| x.as_u64()).unwrap_or(4) as u8;
 
-    let candidates = pool.ranked();
     if candidates.is_empty() {
         return Err("豆包账号池没有可用账号（未登录或全部冷却）".into());
     }
@@ -347,12 +355,12 @@ pub fn chat_with_failover(
             std::thread::sleep(Duration::from_millis(settings.doubao.gap_ms));
         }
         let Some(session) = doubao_auth::load_session(&account.id) else {
-            pool.mark_session_dead(&account.id, "会话文件缺失或无法解密");
+            report(DoubaoReport::SessionDead(account.id.clone(), "会话文件缺失或无法解密".into()));
             events.push(format!("账号 {} 需要重新登录", account.nickname));
             continue;
         };
         if !session.has_session() {
-            pool.mark_session_dead(&account.id, "缺少 sessionid，Cookie 已失效");
+            report(DoubaoReport::SessionDead(account.id.clone(), "缺少 sessionid，Cookie 已失效".into()));
             events.push(format!("账号 {} 缺少 sessionid，需要重新登录", account.nickname));
             continue;
         }
@@ -379,9 +387,9 @@ pub fn chat_with_failover(
                     Fail::Other => 0,
                 };
                 if kind == Fail::SessionDead {
-                    pool.mark_session_dead(&account.id, "会话已失效，请重新登录");
+                    report(DoubaoReport::SessionDead(account.id.clone(), "会话已失效，请重新登录".into()));
                 } else {
-                    pool.record_failure(&account.id, &format!("{} {}", kind.name(), status), cooldown);
+                    report(DoubaoReport::Failure(account.id.clone(), format!("{} {}", kind.name(), status), cooldown));
                 }
                 events.push(format!("账号 {} 失败：{} ({})", account.nickname, kind.name(), status));
                 last_error = format!("{} ({}) {}", kind.name(), status, text.chars().take(160).collect::<String>());
@@ -392,7 +400,7 @@ pub fn chat_with_failover(
                 continue;
             }
             Err(e) => {
-                pool.record_failure(&account.id, &format!("network {}", e), 0);
+                report(DoubaoReport::Failure(account.id.clone(), format!("network {}", e), 0));
                 events.push(format!("账号 {} 网络错误：{}", account.nickname, e));
                 last_error = format!("network {}", e);
                 continue;
@@ -459,7 +467,7 @@ pub fn chat_with_failover(
         if emitted.is_empty() {
             let text = String::from_utf8_lossy(&raw).chars().take(300).collect::<String>();
             let kind = classify(200, &text);
-            pool.record_failure(&account.id, "空响应", settings.doubao.risk_cooldown_ms);
+            report(DoubaoReport::Failure(account.id.clone(), "空响应".into(), settings.doubao.risk_cooldown_ms));
             events.push(format!("账号 {} 返回空内容", account.nickname));
             last_error = format!("豆包返回空内容：{}", text);
             if !kind.failover() {
@@ -477,7 +485,7 @@ pub fn chat_with_failover(
             let _ = sink(b"data: [DONE]\n\n");
         }
 
-        pool.record_success(&account.id);
+        report(DoubaoReport::Success(account.id.clone()));
         events.push(format!("账号 {} 命中（首字 {}ms）", account.nickname, first_byte_ms));
         return Ok(DoubaoChatResult {
             body: sse,
@@ -491,4 +499,21 @@ pub fn chat_with_failover(
         last_error = "没有可用豆包账号".into();
     }
     Err(format!("所有豆包账号均不可用：{}", last_error))
+}
+
+/// 原签名包装：短锁内取账号快照，IO 全程不持锁，结束时在短锁内回写状态。
+pub fn chat_with_failover(
+    pool: &mut DoubaoPool,
+    body_json: &str,
+    settings: &Settings,
+    stream_out: Option<&mut crate::upstream::ChunkSink<'_>>,
+) -> Result<DoubaoChatResult, String> {
+    let candidates = pool.ranked();
+    chat_with_failover_snapshot(candidates, body_json, settings, stream_out, &mut |ev| {
+        match ev {
+            DoubaoReport::Success(id) => pool.record_success(&id),
+            DoubaoReport::Failure(id, msg, ms) => pool.record_failure(&id, &msg, ms),
+            DoubaoReport::SessionDead(id, reason) => pool.mark_session_dead(&id, &reason),
+        }
+    })
 }

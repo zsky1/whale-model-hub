@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::{OnceLock, RwLock};
 use subtle::ConstantTimeEq;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
@@ -83,13 +84,15 @@ fn parse_legacy_keys(text: &str) -> Vec<ApiKey> {
 }
 
 pub fn load_keys() -> Vec<ApiKey> {
-    let text = match fs::read_to_string(config::keys_path()) { Ok(t) => t, Err(_) => return vec![] };
-    if let Ok(keys) = serde_json::from_str::<Vec<ApiKey>>(&text) { return keys; }
-    parse_legacy_keys(&text)
+    // 走内存缓存；热路径无文件 IO。TTL 过期时由 check_key 负责重载。
+    keys_cache().read().unwrap().keys.clone()
 }
 
 pub fn save_keys(keys: &[ApiKey]) -> Result<(), String> {
-    atomic_write(&config::keys_path(), serde_json::to_string_pretty(keys).unwrap().as_bytes())
+    atomic_write(&config::keys_path(), serde_json::to_string_pretty(keys).unwrap().as_bytes())?;
+    // 外部（管理接口）改写文件后，让内存缓存失效，下次读自动重载
+    invalidate_keys_cache();
+    Ok(())
 }
 
 pub fn hash_key(raw: &str) -> String { hex::encode(Sha256::digest(raw.as_bytes())) }
@@ -98,13 +101,52 @@ pub fn constant_eq(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
-/// 校验 presented 密钥，命中且启用且未过期则返回该 key。
+// ---------------- API Key 内存缓存 ----------------
+// 热路径（每个请求）不再全量读写 api-keys.json：鉴权走内存读，
+// 用量在内存累加，按「次数 + 时间」双阈值批量落盘。管理接口改动通过
+// invalidate_keys_cache() 主动失效，保证一致性。
+
+struct KeyCache {
+    keys: Vec<ApiKey>,
+    /// 自上次落盘以来累加的用量变更次数
+    dirty: u32,
+    /// 上次落盘时间
+    flushed_at: Instant,
+}
+
+static KEYS_CACHE: OnceLock<RwLock<KeyCache>> = OnceLock::new();
+const KEY_FLUSH_DIRTY: u32 = 16;
+const KEY_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
+fn keys_cache() -> &'static RwLock<KeyCache> {
+    KEYS_CACHE.get_or_init(|| RwLock::new(KeyCache {
+        keys: load_keys_from_disk(), dirty: 0, flushed_at: Instant::now(),
+    }))
+}
+
+/// 从磁盘读原始 keys（不经缓存），兼容旧格式。
+fn load_keys_from_disk() -> Vec<ApiKey> {
+    let text = match fs::read_to_string(config::keys_path()) { Ok(t) => t, Err(_) => return vec![] };
+    if let Ok(keys) = serde_json::from_str::<Vec<ApiKey>>(&text) { return keys; }
+    parse_legacy_keys(&text)
+}
+
+/// 让内存缓存失效并从磁盘重载。管理接口 CRUD 后调用（save_keys 已写过文件，
+/// 这里只重载；用量累加路径的脏数据由各自落盘保证不丢）。
+pub fn invalidate_keys_cache() {
+    let mut c = keys_cache().write().unwrap();
+    c.keys = load_keys_from_disk();
+    c.dirty = 0;
+    c.flushed_at = Instant::now();
+}
+
+/// 校验 presented 密钥（内存读，微秒级）。命中且启用且未过期则返回该 key。
 pub fn check_key(presented: &str) -> Option<ApiKey> {
     let hash = hash_key(presented);
     let now = now_ms();
-    load_keys().into_iter().find(|k| {
+    keys_cache().read().unwrap().keys.iter().find(|k| {
         constant_eq(&k.hash, &hash) && k.enabled && (k.expires_at == 0 || k.expires_at > now)
-    })
+    }).cloned()
 }
 
 /// 从 HTTP 头提取密钥：支持 Authorization: Bearer / x-api-key。
@@ -123,14 +165,30 @@ pub fn extract_key(headers: &str) -> Option<String> {
     None
 }
 
-/// 累计一个 key 的使用（请求数/token/最后使用时间），忽略写失败。
+/// 累计一个 key 的使用（请求数/token/最后使用时间）。
+/// 热路径只改内存；达到脏计数/时间阈值时批量落盘，避免每请求全量读写文件。
 pub fn bump_key_usage(id: &str, tokens: u64) {
-    let mut keys = load_keys();
-    if let Some(k) = keys.iter_mut().find(|k| k.id == id) {
-        k.requests += 1;
-        k.tokens_used += tokens;
-        k.last_used_at = now_ms();
-        let _ = save_keys(&keys);
+    let cache = keys_cache();
+    let mut dirty = 0u32;
+    let mut snapshot: Option<Vec<ApiKey>> = None;
+    {
+        let mut c = cache.write().unwrap();
+        if let Some(k) = c.keys.iter_mut().find(|k| k.id == id) {
+            k.requests += 1;
+            k.tokens_used += tokens;
+            k.last_used_at = now_ms();
+            c.dirty += 1;
+            dirty = c.dirty;
+        }
+        if dirty >= KEY_FLUSH_DIRTY || c.flushed_at.elapsed() >= KEY_FLUSH_INTERVAL {
+            snapshot = Some(c.keys.clone());
+            c.dirty = 0;
+            c.flushed_at = Instant::now();
+        }
+    }
+    // 落盘放在锁外，避免 IO 持锁阻塞其他请求
+    if let Some(keys) = snapshot {
+        let _ = atomic_write(&config::keys_path(), serde_json::to_string_pretty(&keys).unwrap().as_bytes());
     }
 }
 

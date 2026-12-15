@@ -5,6 +5,7 @@ use crate::config::Settings;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CLIENT_UA: &str = "CLI/2.63.2 CodeBuddy/2.63.2";
@@ -103,13 +104,35 @@ pub struct ChatResult {
 /// 流式回调：由网关传入，上游每读到一块 SSE 就推给客户端，实现真流式转发。
 pub type ChunkSink<'a> = dyn FnMut(&[u8]) + Send + 'a;
 
-/// 带 failover 的上游流式调用。
-/// stream_out: Some(sink) 时逐块转发（真流式）；None 时全量缓冲（非流式协议转换用）。
-pub fn chat_with_failover(
-    pool: &mut AccountPool,
+/// 账号状态回写事件。IO 在锁外完成后，由调用方在短锁内应用，避免持锁做网络请求。
+#[derive(Debug, Clone)]
+pub enum AccountReport {
+    Success(String),
+    Failure(String, Kind, Option<u64>),
+}
+
+/// 从账号池挑出本次调用可用的候选账号快照（纯读，调用方持锁时间仅限本函数）。
+pub fn pick_candidates(pool: &AccountPool) -> Vec<Account> {
+    let now = now_secs();
+    let mut candidates: Vec<Account> = pool.ranked().into_iter()
+        .filter(|a| a.expires_at == 0 || a.expires_at >= now)
+        .collect();
+    if candidates.is_empty() {
+        // 全池无可用账号时：若关闭池开关/或全部冷却，退回所有账号直接尝试一次（参考项目语义）
+        candidates = pool.accounts.iter().filter(|a| a.expires_at == 0 || a.expires_at >= now).cloned().collect();
+    }
+    candidates
+}
+
+/// 无锁快照版流式调用：候选账号由调用方在短锁内 clone，本函数全程不碰账号池锁，
+/// 网络 IO 完成后通过 report 回调把状态变更交还调用方（由其在短锁内落地）。
+/// 这样多个请求的上游 IO 可以真正并行，管理接口也不再被长 IO 阻塞。
+pub fn chat_with_failover_snapshot(
+    candidates: Vec<Account>,
     body_json: &str,
     settings: &Settings,
     mut stream_out: Option<&mut ChunkSink<'_>>,
+    report: &mut dyn FnMut(AccountReport),
 ) -> Result<ChatResult, String> {
     // system 头 + 稳定会话 id
     let mut v: serde_json::Value = serde_json::from_str(body_json).map_err(|_| "invalid json")?;
@@ -123,14 +146,6 @@ pub fn chat_with_failover(
     let prepared = v.to_string();
     let conv_id = stable_conversation_id(&prepared);
 
-    let now = now_secs();
-    let mut candidates: Vec<Account> = pool.ranked().into_iter()
-        .filter(|a| a.expires_at == 0 || a.expires_at >= now)
-        .collect();
-    if candidates.is_empty() {
-        // 全池无可用账号时：若关闭池开关/或全部冷却，退回所有账号直接尝试一次（参考项目语义）
-        candidates = pool.accounts.iter().filter(|a| a.expires_at == 0 || a.expires_at >= now).cloned().collect();
-    }
     if candidates.is_empty() { return Err("没有可用账号（全部过期或冷却中）".into()); }
 
     let mut events = Vec::new();
@@ -173,7 +188,7 @@ pub fn chat_with_failover(
                         account: account.nickname.clone(), first_byte_ms: first_byte, status: 200, success: true,
                     });
                 }
-                pool.record_success(&account.id);
+                report(AccountReport::Success(account.id.clone()));
                 events.push(format!("账号 {} 命中（首字 {}ms）", account.nickname, first_byte));
                 return Ok(ChatResult {
                     body: String::from_utf8_lossy(&all).to_string(), events,
@@ -185,7 +200,7 @@ pub fn chat_with_failover(
                 let _ = resp.into_reader().take(4096).read_to_string(&mut text);
                 let kind = accounts::classify(status, &text);
                 let reset = accounts::parse_reset_ms(&text);
-                pool.record_failure(&account.id, kind, reset);
+                report(AccountReport::Failure(account.id.clone(), kind, reset));
                 events.push(format!("账号 {} 失败：{} ({})", account.nickname, accounts::kind_name(kind), status));
                 last_error = format!("{} ({}) {}", accounts::kind_name(kind), status, &text.chars().take(160).collect::<String>());
                 // 诊断：4xx 时把实际转发给上游的 body 与响应落盘，便于精确定位协议兼容问题
@@ -199,7 +214,7 @@ pub fn chat_with_failover(
                 }
             }
             Err(e) => {
-                pool.record_failure(&account.id, Kind::Server, None);
+                report(AccountReport::Failure(account.id.clone(), Kind::Server, None));
                 events.push(format!("账号 {} 网络错误：{}", account.nickname, e));
                 last_error = format!("server {}", e);
             }
@@ -208,11 +223,34 @@ pub fn chat_with_failover(
     Err(format!("所有账号均不可用：{}", last_error))
 }
 
+/// 原签名包装：短锁内取账号快照，IO 全程不持锁，结束时在短锁内回写状态。
+/// 供管理侧探测（临时单账号池）等不追求高并发的调用点使用，签名保持不变。
+pub fn chat_with_failover(
+    pool: &mut AccountPool,
+    body_json: &str,
+    settings: &Settings,
+    stream_out: Option<&mut ChunkSink<'_>>,
+) -> Result<ChatResult, String> {
+    let candidates = pick_candidates(pool);
+    let result = chat_with_failover_snapshot(candidates, body_json, settings, stream_out, &mut |ev| {
+        match ev {
+            AccountReport::Success(id) => pool.record_success(&id),
+            AccountReport::Failure(id, kind, reset) => pool.record_failure(&id, kind, reset),
+        }
+    });
+    result
+}
+
 // ---------------- 图片生成（POST /v2/images/generations | /edits） ----------------
 
 pub fn image_generate(pool: &mut AccountPool, body: &str, settings: &Settings) -> Result<String, String> {
     let account = pool.ranked().into_iter().next()
         .ok_or_else(|| "没有可用账号".to_string())?;
+    image_generate_snapshot(account, body, settings)
+}
+
+/// 无锁版生图：账号由调用方在短锁内取好，IO 全程不持锁。
+pub fn image_generate_snapshot(account: Account, body: &str, settings: &Settings) -> Result<String, String> {
     let has_image = body.contains("\"image\"");
     let path = if has_image { "/v2/images/edits" } else { "/v2/images/generations" };
     let url = format!("{}{}", base_of(&account, settings), path);
@@ -232,6 +270,11 @@ pub fn image_generate(pool: &mut AccountPool, body: &str, settings: &Settings) -
 
 pub fn video_submit(pool: &mut AccountPool, body: &str, settings: &Settings) -> Result<String, String> {
     let account = pool.ranked().into_iter().next().ok_or_else(|| "没有可用账号".to_string())?;
+    video_submit_snapshot(account, body, settings)
+}
+
+/// 无锁版视频提交：账号由调用方在短锁内取好，IO 全程不持锁。
+pub fn video_submit_snapshot(account: Account, body: &str, settings: &Settings) -> Result<String, String> {
     let url = format!("{}/v2/videos/generations", base_of(&account, settings));
     let mut req = ureq::post(&url).timeout(Duration::from_millis(60_000));
     for (k, v) in chat_headers(&account, settings, &uuid4()) { req = req.set(&k, &v); }
@@ -247,6 +290,11 @@ pub fn video_submit(pool: &mut AccountPool, body: &str, settings: &Settings) -> 
 
 pub fn video_poll(pool: &mut AccountPool, task_id: &str, settings: &Settings) -> Result<String, String> {
     let account = pool.ranked().into_iter().next().ok_or_else(|| "没有可用账号".to_string())?;
+    video_poll_snapshot(account, task_id, settings)
+}
+
+/// 无锁版视频轮询：账号由调用方在短锁内取好，IO 全程不持锁。
+pub fn video_poll_snapshot(account: Account, task_id: &str, settings: &Settings) -> Result<String, String> {
     let url = format!("{}/v2/videos/tasks", base_of(&account, settings));
     let body = serde_json::json!({"task_id": task_id}).to_string();
     let mut req = ureq::post(&url).timeout(Duration::from_millis(60_000));

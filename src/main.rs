@@ -236,6 +236,7 @@ fn main() {
         running: std::sync::Mutex::new(false),
         limiter,
         refresh_seq: std::sync::Mutex::new(0),
+        rr_cursor: std::sync::atomic::AtomicUsize::new(0),
     });
 
     // 同时启动 API 端口与管理端口（各自独立监听、独立顺延）。

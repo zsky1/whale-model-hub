@@ -1,6 +1,6 @@
 [package]
 name = "whale-model-hub"
-version = "1.4.0"
+version = "1.5.0"
 description = "Whale Model Hub - independent headless API gateway service (no GUI, Linux/Windows/macOS)"
 edition = "2021"
 
