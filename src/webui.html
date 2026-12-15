@@ -122,6 +122,8 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
   <h1>Whale 模型网关</h1>
   <span class="sub"><span class="dot"></span><span id="gwStatus">连接中…</span></span>
   <div class="hdr-actions">
+    <span class="ver" id="lastRefresh" title="数据最近一次刷新时间" style="cursor:default">刷新于 —</span>
+    <button class="upd" id="refreshBtn" onclick="refreshCurrentTab(true)" title="立即刷新当前页数据（不重载页面）">↻ 刷新</button>
     <span class="ver" id="verTag">v—</span>
     <button class="upd" id="updBtn" onclick="onUpdateClick()">检查更新</button>
   </div>
@@ -589,6 +591,15 @@ function pollUpdate(){
 }
 setTimeout(()=>checkUpdate(true),1200);
 
+// 每个 tab 的数据加载器（只更新本页 DOM，不重载整页）
+const TAB_LOADERS={overview:loadOverview,'wb-accounts':loadAccounts,'wb-models':loadModels,
+  'db-accounts':loadDoubao,'db-models':loadDoubaoModels,keys:loadKeys,
+  usage:loadUsage,settings:loadSettings,doctor:loadDoctor,docs:renderDocs};
+// 自动刷新时跳过：表单/静态页，避免覆盖用户正在编辑的输入
+const AUTO_SKIP=new Set(['settings','docs']);
+let activeTab='overview';
+let lastRefresh=0;
+
 function goTab(name){
   const btn=document.querySelector('#sidebar button[data-tab="'+name+'"]');
   if(!btn) return;
@@ -597,11 +608,29 @@ function goTab(name){
   btn.classList.add('active');
   const el=document.getElementById('tab-'+name);
   if(el) el.classList.add('active');
-  const loaders={overview:loadOverview,'wb-accounts':loadAccounts,'wb-models':loadModels,
-    'db-accounts':loadDoubao,'db-models':loadDoubaoModels,keys:loadKeys,
-    usage:loadUsage,settings:loadSettings,doctor:loadDoctor,docs:renderDocs};
-  if(loaders[name]) loaders[name]();
+  activeTab=name;
+  if(TAB_LOADERS[name]) TAB_LOADERS[name]();
 }
+
+// 局部刷新当前页：只重新拉取当前 tab 的数据并重绘，页面不重载、滚动位置/输入不丢。
+// manual=true 为用户点「刷新」按钮：强制刷新任意页（含表单页）；
+// manual=false 为 5 分钟定时：跳过表单/静态页，避免打断编辑。
+async function refreshCurrentTab(manual){
+  if(!manual && AUTO_SKIP.has(activeTab)) return;
+  const loader=TAB_LOADERS[activeTab];
+  if(!loader) return;
+  try{
+    await loader();
+    lastRefresh=Date.now();
+    const d=new Date(lastRefresh);
+    const hh=String(d.getHours()).padStart(2,'0'),mm=String(d.getMinutes()).padStart(2,'0'),ss=String(d.getSeconds()).padStart(2,'0');
+    const tag=$('#lastRefresh'); if(tag) tag.textContent='刷新于 '+hh+':'+mm+':'+ss;
+    if(manual) toast('已刷新当前页');
+  }catch(e){
+    if(manual) toast('刷新失败: '+(e&&e.message||e));
+  }
+}
+
 document.querySelectorAll('#sidebar button[data-tab]').forEach(b=>b.onclick=()=>goTab(b.dataset.tab));
 goTab('overview');
 
@@ -919,7 +948,8 @@ async function loadAccounts(){
       const limitCell=limited
         ? `<span class="mono">${esc(a.recoverAt||fmtCool(cooldownOf(a))||'—')} 后可再用 · 约 ${a.limitedHours} 小时后</span>`
         : (lastErrOf(a)?`<span class="mono muted">${esc(lastErrOf(a))}</span>`:'<span class="muted">—</span>');
-      const testTd=`<span class="mono muted">测得 · ${fmtAgo(a.lastTested)}</span>`;
+      const upd=a.lastUpdated?`<span class="mono muted" style="display:block">更新 · ${fmtAgo(a.lastUpdated)}</span>`:'';
+      const testTd=`<span class="mono muted">测得 · ${fmtAgo(a.lastTested)}</span>${upd}`;
       return `<tr>
       <td><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${dotOf(a)};margin-right:8px"></span><b>${esc(a.nickname)}</b>${a.currentUse?' <span class="badge ok">当前使用</span>':''}</td>
       <td><input type="checkbox" data-id="${esc(a.id)}" ${pool?'checked':''} onchange="togglePool('${esc(a.id)}',this.checked)"> ${a.autoSort!==false?'<span class="tag">自动排序</span>':''}</td>
@@ -1188,8 +1218,8 @@ async function loginGuide(){
   }
 }
 
-// 每 5 分钟自动刷新一次积分（与官方客户端节奏一致）
-setInterval(()=>{if(document.querySelector('#tab-wb-accounts.active'))refreshCredits()},5*60*1000);
+// 每 5 分钟自动局部刷新当前页数据（账号/积分/状态/更新时间由后端定时落盘后呈现）
+setInterval(()=>refreshCurrentTab(false),5*60*1000);
 
 async function loadModels(){
   try{

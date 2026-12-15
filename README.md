@@ -274,19 +274,24 @@ whale-model-hub.exe
 data/
 ├── settings.json           设置
 ├── api-keys.json           API 密钥（含指纹，不存明文）
-├── account-states.json     账号状态（限流/冷却/余额等）
 ├── usage.jsonl             逐条调用记录
-├── credentials/            自持账号凭据
-├── doubao/                 豆包通道（与上方完全独立）
-│   ├── accounts.json       豆包账号
+├── workbuddy/              WorkBuddy 通道数据（与 doubao 完全独立）
+│   ├── account-states.json   账号状态 / 限流冷却 / 余额 / 积分 / 最近更新时间
+│   ├── activity.jsonl        活动记录
+│   ├── auto-ops.json         自动任务运行状态
+│   └── credentials/          自持账号凭据（按区域分子目录）
+├── doubao/                 豆包通道数据
+│   ├── accounts.json       豆包账号 / 积分 / 额度 / 最近检查时间
 │   ├── states.json         豆包冷却 / 额度状态
 │   ├── catalog.json        豆包模型目录缓存
 │   ├── credentials.key     macOS / Linux 的 AES 密钥（0600）
 │   └── sessions/           豆包会话密文
-└── whale.log               运行日志
+└── logs/                   运行日志（按日期拆分，自动保留最近 2 天）
+    ├── whale-2026-12-15.log
+    └── whale-2026-12-14.log
 ```
 
-数据不上传，全部本地保存。
+数据不上传，全部本地保存。两个通道的账号数据分别放在 `workbuddy/` 与 `doubao/`，互不干扰；余额 / 积分 / 更新时间由每 5 分钟的后台任务刷新并落盘，服务重启后依然保留。旧版本平铺在 `data/` 根目录的数据会在首次启动时自动迁移到对应子目录。
 
 > **数据持久化说明**：数据目录以 **exe 所在目录为锚点**，与启动时的当前工作目录无关。
 > 无论双击 exe、用快捷方式、还是从别的目录拉起，读写的都是同一个 `data/`。

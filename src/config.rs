@@ -255,30 +255,69 @@ pub fn home() -> PathBuf {
     });
     let _ = fs::create_dir_all(&p);
     DATA_DIR.set(p.clone()).ok();
+    // 首次解析数据目录时，把历史上平铺在根目录的 WorkBuddy 账号数据
+    // 迁移到 workbuddy/ 子目录；Doubao 早已在 doubao/ 下，无需处理。
+    migrate_legacy_layout(&p);
     p
 }
 
+/// 旧版本把 WorkBuddy 账号状态/运营状态平铺在 data/ 根目录。
+/// 新版本改为 data/workbuddy/ 与 data/doubao/ 分目录。这里做一次性迁移：
+/// 仅当目标不存在时才搬（绝不覆盖新数据），失败静默，不阻塞启动。
+fn migrate_legacy_layout(home: &std::path::Path) {
+    let wb = home.join("workbuddy");
+    for name in ["account-states.json", "auto-ops.json", "activity.jsonl"] {
+        let old = home.join(name);
+        let new = wb.join(name);
+        if old.is_file() && !new.exists() {
+            if fs::create_dir_all(&wb).is_ok() && fs::rename(&old, &new).is_ok() {
+                let _ = fs::write(home.join("MIGRATED.txt"), format!("moved {} -> workbuddy/{}\n", name, name));
+            }
+        }
+    }
+    // 凭据目录（账号信息本体）历史平铺在 data/credentials/，一并归位。
+    let old_cred = home.join("credentials");
+    let new_cred = wb.join("credentials");
+    if old_cred.is_dir() && !new_cred.exists() {
+        if fs::create_dir_all(&wb).is_ok() && fs::rename(&old_cred, &new_cred).is_ok() {
+            let _ = fs::write(home.join("MIGRATED.txt"), "moved credentials/ -> workbuddy/credentials/\n");
+        }
+    }
+}
+
+/// WorkBuddy 通道数据目录：data/workbuddy/。
+/// 与 Doubao 的 data/doubao/ 平级：账号信息（凭据）、账号状态、余额/积分、
+/// 最近更新时间、定时任务状态全部归到本目录，两个通道彻底分开。
+pub fn workbuddy_dir() -> PathBuf {
+    let p = home().join("workbuddy");
+    let _ = fs::create_dir_all(&p);
+    p
+}
+
+// 全局共享数据（API 密钥 / 用量 / 模型目录 / 设置）仍留在 data/ 根目录。
 pub fn settings_path() -> PathBuf { home().join("settings.json") }
 pub fn keys_path() -> PathBuf { home().join("api-keys.json") }
 pub fn usage_path() -> PathBuf { home().join("usage.jsonl") }
 pub fn catalog_path() -> PathBuf { home().join("catalog.json") }
 pub fn models_state_path() -> PathBuf { home().join("models-state.json") }
-pub fn log_path() -> PathBuf { home().join("whale.log") }
-pub fn activity_path() -> PathBuf { home().join("activity.jsonl") }
-pub fn auto_ops_path() -> PathBuf { home().join("auto-ops.json") }
-pub fn account_states_path() -> PathBuf { home().join("account-states.json") }
+/// 日志目录（按日期拆分的 whale-YYYY-MM-DD.log 位于此，见 logging.rs）。
+pub fn log_path() -> PathBuf { home().join("logs") }
+// WorkBuddy 账号维度数据归入 workbuddy/。
+pub fn activity_path() -> PathBuf { workbuddy_dir().join("activity.jsonl") }
+pub fn auto_ops_path() -> PathBuf { workbuddy_dir().join("auto-ops.json") }
+pub fn account_states_path() -> PathBuf { workbuddy_dir().join("account-states.json") }
 /// 账号凭据目录（项目自持，完全独立，不再读取 ~/.dsh）。
-/// 每个区域一个子目录：data/credentials/{region}/*.json
+/// 每个区域一个子目录：data/workbuddy/credentials/{region}/*.json
 pub fn credentials_dir(region: &str) -> PathBuf {
     let safe: String = region.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    let p = home().join("credentials").join(if safe.is_empty() { "default" } else { &safe });
+    let p = workbuddy_dir().join("credentials").join(if safe.is_empty() { "default" } else { &safe });
     let _ = fs::create_dir_all(&p);
     p
 }
 /// 凭据回收站：删除账号时把凭据文件移动到这里，可随时恢复。
-pub fn credentials_trash_dir(region: &str) -> PathBuf {
+pub fn credentials_trash_dir(region: &str) ->PathBuf {
     let safe: String = region.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    let p = home().join("credentials").join("_trash").join(if safe.is_empty() { "default" } else { &safe });
+    let p = workbuddy_dir().join("credentials").join("_trash").join(if safe.is_empty() { "default" } else { &safe });
     let _ = fs::create_dir_all(&p);
     p
 }

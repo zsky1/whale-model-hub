@@ -78,6 +78,8 @@ pub struct AccountView {
     pub auto_sort: bool,
     /// 最近一次测试/成功时间（RFC3339）；前端显示"测得 · N 分钟前"
     pub last_tested: Option<String>,
+    /// 余额/积分最近一次真实更新时间（RFC3339），由 5 分钟定时任务落盘
+    pub last_updated: Option<String>,
     /// 限流还剩多少小时（向上取整，仅 cooldown 中有效）
     pub limited_hours: Option<u32>,
     /// 限流恢复的本地时间文本（如 "12/13 00:00"）
@@ -96,6 +98,12 @@ struct State {
     bench_manual: bool,
     /// 积分耗尽：需正余额证据才回池
     exhausted: bool,
+    /// 剩余积分/余额（落盘，重启后不再丢失）
+    credits: Option<f64>,
+    /// 积分最近到期时间 ms
+    credit_expiry: u64,
+    /// 余额/状态最近一次真实更新时间 ms（定时刷新写入）
+    last_updated: u64,
 }
 
 /// 持久化账号运行时状态（限流/停权/测试时间），使重启后仍能看到限流。
@@ -287,7 +295,7 @@ impl AccountPool {
     }
 
     pub fn load(regions: &[String]) -> Self {
-        let cred_root = crate::config::home().join("credentials");
+        let cred_root = crate::config::workbuddy_dir().join("credentials");
         crate::logging::info("accounts", &format!("load start, credentials={}, regions={:?}", cred_root.display(), regions));
         let mut accounts = Vec::new();
         for region in regions {
@@ -340,6 +348,14 @@ impl AccountPool {
         crate::logging::info("accounts", &format!("load done, total={}", accounts.len()));
         let states = load_states();
         if !states.is_empty() { crate::logging::info("accounts", &format!("restored {} runtime states", states.len())); }
+        // 把落盘的余额/积分/到期时间回填到账号，重启后不再回到"未读取"状态。
+        for a in &mut accounts {
+            if let Some(s) = states.get(&a.id) {
+                if s.credits.is_some() { a.credits = s.credits; }
+                if s.credit_expiry > 0 { a.credit_expiry = s.credit_expiry; }
+                if s.last_updated > 0 { a.last_refresh_at = s.last_updated; }
+            }
+        }
         Self { accounts, states, pool_members: vec![], pool_enabled: true, safety_line: 0.0 }
     }
 
@@ -485,14 +501,20 @@ impl AccountPool {
         self.update_credits(id, credits, 0);
     }
 
-    /// 更新余额与到期时间，并重置"积分耗尽"标记（余额 > 0 时）
+    /// 更新余额与到期时间，并重置"积分耗尽"标记（余额 > 0 时）。
+    /// 余额/到期时间/更新时间一并写入运行时状态落盘，重启后不丢。
     pub fn update_credits(&mut self, id: &str, credits: f64, expiry_ms: u64) {
+        let now = now_ms();
         if let Some(a) = self.accounts.iter_mut().find(|a| a.id == id) {
             a.credits = Some(credits);
             if expiry_ms > 0 { a.credit_expiry = expiry_ms; }
+            a.last_refresh_at = now;
         }
+        let s = self.states.entry(id.to_string()).or_default();
+        s.credits = Some(credits);
+        if expiry_ms > 0 { s.credit_expiry = expiry_ms; }
+        s.last_updated = now;
         if credits > 0.0 {
-            let s = self.states.entry(id.to_string()).or_default();
             s.exhausted = false;
             s.last_error = None;
         }
@@ -536,6 +558,9 @@ impl AccountPool {
                 last_tested: if last_ok > 0 {
                     chrono::DateTime::from_timestamp_millis(last_ok as i64).map(|d| d.to_rfc3339())
                 } else { None },
+                last_updated: s.and_then(|x| if x.last_updated > 0 {
+                    chrono::DateTime::from_timestamp_millis(x.last_updated as i64).map(|d| d.to_rfc3339())
+                } else { None }),
                 limited_hours: hours,
                 recover_at: recover,
             }
