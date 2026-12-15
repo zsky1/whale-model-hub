@@ -224,12 +224,17 @@ code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--acce
       <button class="ghost" onclick="openDoubaoCookie()">手动粘贴 Cookie</button>
       <button class="ghost" onclick="refreshDoubaoQuota(this)">刷新额度</button>
       <button class="ghost" onclick="loadDoubaoCheckin(this)">刷新签到状态</button>
-      <button class="ghost" onclick="claimDoubaoCheckin(this)">立即签到</button>
+      <button class="ghost" onclick="inspectDoubaoCheckin(this)">浏览器核对签到</button>
+      <button class="ghost" onclick="claimDoubaoCheckin(this)">一键签到</button>
+      <button class="ghost" onclick="checkDoubaoAccounts(this)">检查账号状态</button>
+      <button class="ghost" onclick="exportDoubaoBackup(this)">导出账号备份</button>
+      <button class="ghost" onclick="document.getElementById('doubaoBackupFile').click()">导入账号备份</button>
+      <input type="file" id="doubaoBackupFile" accept="application/json,.json" style="display:none" onchange="importDoubaoBackup(this)">
       <label class="switch"><input type="checkbox" id="doubaoAutoCheckin" onchange="saveDoubaoAutoCheckin()"> 每天自动签到</label>
     </div>
-    <p class="hint">豆包与 WorkBuddy 的账号池完全独立：登录、冷却、额度、签到互不影响。会话只密封在本机——Windows 用 DPAPI，macOS / Linux 用 AES-256-GCM。<br>额度读取走 <code>quota/summary/</code>（POST）+ <code>subscription/overview</code>；签到先查状态，已签不发写请求，需要活动页签名的账号请用「立即签到」或浏览器打开活动页点一次。</p>
+    <p class="hint">豆包与 WorkBuddy 的账号池完全独立：登录、冷却、额度、签到互不影响。会话在本机密封保存（Windows DPAPI / 其他系统 AES-256-GCM）。<br>签到由一次性无界面浏览器打开豆包官方活动页、用页面自身签名并提交一笔领取，不会循环重试；结果不明会标记「待核对」，需先去官方页面确认。<b>自动签到每天北京时间 09:00 起执行。</b><br><b>导出的备份含明文 Cookie，等同于账号密码，请勿分享或上传。</b></p>
     <div class="table-scroll"><table>
-      <thead><tr><th>账号</th><th>状态</th><th>套餐</th><th>套餐积分</th><th>赠送额度</th><th>重置 / 到期</th><th>签到</th><th>最近检查</th><th>操作</th></tr></thead>
+      <thead><tr><th>账号</th><th>状态</th><th>套餐 / 可用积分</th><th>套餐积分</th><th>赠送额度</th><th>重置 / 到期</th><th>签到</th><th>最近检查</th><th>操作</th></tr></thead>
       <tbody id="doubaoBody"></tbody>
     </table></div>
     <div id="doubaoCheckin" class="hint" style="margin-top:10px">签到状态未加载</div>
@@ -664,21 +669,24 @@ function renderDoubao(list){
       :a.cooldownUntil?'<span class="badge warn">冷却中</span>'
       :'<span class="badge ok">可用</span>';
     const err=a.lastError?`<div class="muted" style="font-size:11px;max-width:220px">${esc(a.lastError)}</div>`:'';
-    const ck=_dbCheckin[a.id];
-    const ckView=!ck?'—':ck.error?`<span class="badge err" title="${esc(ck.error)}">读取失败</span>`
-      :ck.supported===false?'<span class="badge">无活动</span>'
-      :ck.checkedIn?`<span class="badge ok">已签到${ck.continuousDays?' · '+ck.continuousDays+'天':''}</span>`
-      :'<span class="badge warn">未签到</span>';
+    const ck=_dbCheckin[a.id]||a.checkin;
+    const ckStatus=ck&&(ck.status||(ck.checkedIn?'already':ck.supported===false?'unavailable':ck.error?'error':'pending'));
+    const ckView=!ck||!ckStatus?'—'
+      :ckStatus==='success'?`<span class="badge ok">已领取 +${Math.round(ck.reward||0)}</span>`
+      :ckStatus==='already'?`<span class="badge ok">今日已签</span>`
+      :ckStatus==='unavailable'||ck.supported===false?'<span class="badge">无活动</span>'
+      :ckStatus==='error'||ck.error?`<span class="badge err" title="${esc(ck.error||ck.message||'')}">${ck.needsReview?'待核对':'签到失败'}</span>`
+      :'<span class="badge warn">今日未签</span>';
     return `<tr>
       <td><b>${esc(a.nickname||a.id)}</b><div class="muted" style="font-size:11px">${esc(a.id)}</div></td>
       <td>${state}${err}</td>
-      <td>${esc(a.plan||'—')}</td>
+      <td>${esc(a.plan||'—')}${a.available?`<div class="muted" style="font-size:11px">可用 ${Math.round(a.available)} 积分${a.expiringSoon?` · ${Math.round(a.expiringSoon)} 即将到期`:''}</div>`:''}</td>
       <td>${a.packageTotal>0?`${Math.round(a.packageUsed)} / ${Math.round(a.packageTotal)}`:'—'}<div class="qbar"><i class="${cls}" style="width:${pct}%"></i></div></td>
       <td>${a.incentiveTotal>0?`${Math.round(a.incentiveUsed)} / ${Math.round(a.incentiveTotal)}`:'—'}</td>
       <td>${a.packageResetsAt?('重置 '+fmtCd(a.packageResetsAt)):'—'}${a.incentiveExpiresAt?`<div class="muted" style="font-size:11px">赠送 ${fmtCd(a.incentiveExpiresAt)}</div>`:''}</td>
       <td>${ckView}</td>
       <td>${a.lastChecked?fmtTime(a.lastChecked):'—'}</td>
-      <td><button class="mini ghost" onclick="claimDoubaoCheckin(this,'${esc(a.id)}')">签到</button> <button class="mini ghost" onclick="deleteDoubao('${esc(a.id)}')">删除</button></td>
+      <td><button class="mini ghost" onclick="claimDoubaoCheckin(this,'${esc(a.id)}')">签到</button> <button class="mini ghost" onclick="inspectDoubaoCheckin(this,'${esc(a.id)}')">核对</button> <button class="mini ghost" onclick="deleteDoubao('${esc(a.id)}')">删除</button></td>
     </tr>`;
   }).join('');
 }
@@ -700,10 +708,11 @@ async function loadDoubaoCheckin(btn,silent){
     const r=await api('/admin/doubao/checkin/status','POST',{});
     _dbCheckin=r.status||{};
     const rows=Object.entries(_dbCheckin);
-    const done=rows.filter(([,v])=>v.checkedIn).length;
-    const todo=rows.filter(([,v])=>v.supported!==false&&!v.checkedIn&&!v.error).length;
+    const done=rows.filter(([,v])=>v.checkedIn||v.status==='already'||v.status==='success').length;
+    const todo=rows.filter(([,v])=>v.supported!==false&&!v.checkedIn&&!v.error&&(v.status==='pending'||!v.status)).length;
+    const review=rows.filter(([,v])=>v.needsReview||v.code==='CHECKIN_UNCONFIRMED').length;
     $('#doubaoCheckin').textContent=rows.length
-      ?`签到状态：已签 ${done} · 未签 ${todo} · 共 ${rows.length} 个账号（刷新额度请点上方按钮）`
+      ?`签到状态：已签 ${done} · 未签 ${todo}${review?` · 待核对 ${review}`:''} · 共 ${rows.length} 个账号。待核对账号请先到豆包官方页面确认，勿重复领取。`
       :'暂无豆包账号';
     const d=await api('/admin/doubao/accounts');
     renderDoubao(d.accounts||[]);
@@ -713,14 +722,62 @@ async function loadDoubaoCheckin(btn,silent){
 }
 async function claimDoubaoCheckin(btn,id){
   if(btn)btn.disabled=true;
+  if(btn)btn.textContent='签到中…';
   try{
     const r=await api('/admin/doubao/checkin/claim','POST',id?{id}:{});
     const rows=r.results||[];
+    const s=r.summary||{};
     if(!rows.length)toast('没有可签到的豆包账号');
-    else toast(rows.map(x=>`${x.ok?'✓':'✗'} ${x.message||''}`).join('；'));
+    else toast(`新增领取 ${s.claimed||0} · 今日已签 ${s.already||0} · 失败 ${s.failed||0}；`+rows.map(x=>`${x.ok?'✓':'✗'} ${x.nickname||''} ${x.message||''}`).join('；'));
     await loadDoubaoCheckin(null,true);
   }catch(e){ toast('签到失败：'+e.message) }
+  finally{ if(btn){ btn.disabled=false; btn.textContent=id?'签到':'一键签到' } }
+}
+async function inspectDoubaoCheckin(btn,id){
+  if(btn)btn.disabled=true;
+  try{
+    const r=await api('/admin/doubao/checkin/status','POST',{browser:true,...(id?{id}:{})});
+    const rows=Object.entries(r.status||{});
+    toast(rows.map(([k,v])=>`${v.nickname||k}：${v.error||v.message||(v.checkedIn?'今日已签':'今日未签')}`).join('；')||'未选择账号');
+    await loadDoubaoCheckin(null,true);
+  }catch(e){ toast('核对失败：'+e.message) }
   finally{ if(btn)btn.disabled=false }
+}
+async function checkDoubaoAccounts(btn){
+  if(btn)btn.disabled=true;
+  try{
+    const r=await api('/admin/doubao/check','POST',{force:true});
+    toast(`已检查 ${(r.checked||[]).length} 个账号`);
+    await loadDoubao();
+  }catch(e){ toast('检查失败：'+e.message) }
+  finally{ if(btn)btn.disabled=false }
+}
+async function exportDoubaoBackup(btn){
+  if(btn)btn.disabled=true;
+  try{
+    const r=await api('/admin/doubao/backup/export','POST',{});
+    const blob=new Blob([JSON.stringify(r.backup,null,2)],{type:'application/json'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);
+    a.download='doubao-accounts-backup.json';
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+    toast('备份已下载：含明文 Cookie，请妥善保管，勿分享或上传');
+  }catch(e){ toast('导出失败：'+e.message) }
+  finally{ if(btn)btn.disabled=false }
+}
+async function importDoubaoBackup(input){
+  const file=input.files&&input.files[0];
+  input.value='';
+  if(!file)return;
+  if(file.size>2*1024*1024){ toast('备份文件超过 2 MiB，请分批导入'); return }
+  try{
+    const backup=JSON.parse(await file.text());
+    const r=await api('/admin/doubao/backup/import','POST',{backup});
+    const fail=(r.results||[]).filter(x=>!x.ok);
+    toast(`导入完成：新增 ${r.added||0} · 更新 ${r.updated||0}${fail.length?` · 失败 ${fail.length}（${fail.map(x=>x.error).join('；')}）`:''}`);
+    await loadDoubao();
+  }catch(e){ toast('导入失败：'+e.message) }
 }
 async function saveDoubaoAutoCheckin(){
   const box=$('#doubaoAutoCheckin');

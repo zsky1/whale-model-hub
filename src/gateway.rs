@@ -577,10 +577,6 @@ pub fn run_auto_ops(state: &Arc<GatewayState>, force: bool) -> serde_json::Value
     let settings = state.settings.lock().unwrap().clone();
     let today = store::today_str();
     let mut rec = store::load_auto_ops();
-    if !force && rec.get("last_day").and_then(|v| v.as_str()) == Some(today.as_str()) {
-        return serde_json::json!({"skipped":true,"reason":"今日已执行","last_run_at":rec.get("last_run_at")});
-    }
-    // 读取任何开关后才需要账号列表
     let want_checkin = settings.accounts.auto_checkin;
     let want_redeem = settings.accounts.auto_redeem;
     let want_lightup = settings.accounts.auto_lightup;
@@ -588,6 +584,13 @@ pub fn run_auto_ops(state: &Arc<GatewayState>, force: bool) -> serde_json::Value
     if !(want_checkin || want_redeem || want_lightup || want_doubao_checkin) {
         return serde_json::json!({"skipped":true,"reason":"未启用任何自动任务"});
     }
+    // 豆包的自动签到按北京时间 09:00 起单独记一天，不能被 WorkBuddy 的凌晨任务吃掉
+    let doubao_today_done = rec.get("last_doubao_day").and_then(|v| v.as_str()) == Some(crate::doubao::beijing_today().as_str());
+    if !force && rec.get("last_day").and_then(|v| v.as_str()) == Some(today.as_str())
+        && (!want_doubao_checkin || doubao_today_done) {
+        return serde_json::json!({"skipped":true,"reason":"今日已执行","last_run_at":rec.get("last_run_at")});
+    }
+    let mut ran_doubao = false;
     // 只处理入池账号；一次取快照后释放锁，网络请求不持锁
     let accounts: Vec<_> = {
         let pool = state.pool.lock().unwrap();
@@ -624,50 +627,48 @@ pub fn run_auto_ops(state: &Arc<GatewayState>, force: bool) -> serde_json::Value
         }
     }
 
-    // 豆包的每日签到与 WorkBuddy 完全独立：先查状态，已签/无活动都不发写请求；
-    // 未签时只尝试一次，需要活动页签名就记为「待手动签到」，绝不循环重试。
+    // 豆包自动签到（北京时间 09:00 起）：一次性独立浏览器 + 官方活动页原生点击。
+    // 每题只提交一次；待核对 / 当天已成功 / 当天尝试超过 3 次的账号都跳过。
     if want_doubao_checkin {
-        let targets: Vec<(String, String)> = {
-            let pool = state.doubao.lock().unwrap();
-            pool.accounts.iter()
-                .filter(|a| a.logged_in)
-                .map(|a| (a.id.clone(), a.nickname.clone()))
-                .collect()
-        };
-        for (id, nickname) in targets {
-            let Some(session) = crate::doubao_auth::load_session(&id) else { continue };
-            let label = format!("豆包·{}", nickname);
-            let outcome = match crate::doubao_api::checkin_status(&session) {
-                Ok(st) if st.get("checkedIn").and_then(|v| v.as_bool()) == Some(true) => {
-                    Ok(("今日已签到", 0.0))
-                }
-                Ok(st) if st.get("supported").and_then(|v| v.as_bool()) != Some(true) => {
-                    let why = st.get("reason").and_then(|v| v.as_str()).unwrap_or("无签到活动");
-                    Err(why.to_string())
-                }
-                Ok(_) => match crate::doubao_api::checkin_claim(&session) {
-                    Ok(r) if r.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                        Ok(("签到成功", r.get("reward").and_then(|v| v.as_f64()).unwrap_or(0.0)))
-                    }
-                    Ok(r) if r.get("needBrowser").and_then(|v| v.as_bool()) == Some(true) => {
-                        Err("待手动签到：需在豆包活动页点一次「立即签到」".into())
-                    }
-                    Ok(_) => Err("签到未完成".into()),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
+        use chrono::Timelike;
+        let now_local = chrono::Utc::now().with_timezone(
+            &chrono::FixedOffset::east_opt(8 * 3600).unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap())
+        );
+        let today = crate::doubao::beijing_today();
+        if now_local.hour() < 9 {
+            results.push(serde_json::json!({"account":"豆包","op":"签到","ok":false,"message":"北京时间 09:00 前不执行自动签到"}));
+        } else {
+            ran_doubao = true;
+            let targets: Vec<(String, String, String)> = {
+                let pool = state.doubao.lock().unwrap();
+                pool.accounts.iter()
+                    .filter(|a| a.logged_in && !a.checkin.needs_review)
+                    .filter(|a| a.checkin.date != today || (a.checkin.status != "success" && a.checkin.status != "already"))
+                    .filter(|a| {
+                        a.checkin.date != today || (a.checkin.attempts < 3
+                            && store::now_ms().saturating_sub(a.checkin.checked_at) >= 3_600_000)
+                    })
+                    .map(|a| (a.id.clone(), a.nickname.clone(), a.user_id.clone()))
+                    .collect()
             };
-            match outcome {
-                Ok((msg, reward)) => {
-                    let detail = if reward > 0.0 { format!("{} +{}", msg, reward) } else { msg.to_string() };
-                    store::log_activity(&label, "自动签到", true, &detail);
-                    results.push(serde_json::json!({"account":label,"op":"签到","ok":true,"message":detail}));
-                }
-                Err(e) => {
-                    let d = e.chars().take(160).collect::<String>();
-                    store::log_activity(&label, "自动签到", false, &d);
-                    results.push(serde_json::json!({"account":label,"op":"签到","ok":false,"message":d}));
-                }
+            for (id, nickname, user_id) in targets {
+                let Some(session) = crate::doubao_auth::load_session(&id) else { continue };
+                let label = format!("豆包·{}", nickname);
+                let result = crate::doubao_checkin::browser_checkin(&session, Some(&user_id), false);
+                let outcome = result.unwrap_or_else(|e| crate::doubao_checkin::outcome_from_error(&e));
+                state.doubao.lock().unwrap().update_checkin(&id, &outcome);
+                let detail = if outcome.reward > 0.0 {
+                    format!("{} +{}", outcome.message, outcome.reward)
+                } else {
+                    outcome.message.clone()
+                };
+                let ok = outcome.status != "error";
+                store::log_activity(&label, "自动签到", ok, &detail);
+                results.push(serde_json::json!({
+                    "account": label, "op": "签到", "ok": ok,
+                    "status": outcome.status, "code": outcome.code,
+                    "message": detail,
+                }));
             }
         }
     }
@@ -676,6 +677,9 @@ pub fn run_auto_ops(state: &Arc<GatewayState>, force: bool) -> serde_json::Value
     let success = results.iter().filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)).count();
     let now = store::now_ms();
     rec["last_day"] = serde_json::json!(today);
+    if ran_doubao {
+        rec["last_doubao_day"] = serde_json::json!(crate::doubao::beijing_today());
+    }
     rec["last_run_at"] = serde_json::json!(now);
     rec["success"] = serde_json::json!(success);
     rec["total"] = serde_json::json!(total);
@@ -1661,20 +1665,27 @@ mod admin {
     ) -> (String, bool, Option<String>) {
         let id = session.account_id();
         let quota = crate::doubao_api::fetch_quota(session);
-        let upstream_name = crate::doubao_api::fetch_account_name(session);
+        let identity = crate::doubao_api::fetch_identity(session);
+        let upstream_name = identity.as_ref().ok().map(|i| i.nickname.clone()).filter(|s| !s.is_empty());
         let quota_err = quota.as_ref().err().cloned();
         let quota = quota.ok();
-        let ok = quota.is_some() || upstream_name.is_some();
+        let ok = quota.is_some() || identity.is_ok();
         let name = nickname
             .filter(|s| !s.trim().is_empty())
             .or(upstream_name)
             .unwrap_or_else(|| "豆包账号".to_string());
         let now = store::now_ms();
+        // 重新登录 / 导入同一账号时保留当天的签到记录，避免重复领取
+        let existing = pool.accounts.iter().find(|a| a.id == id);
+        let checkin = existing.map(|a| a.checkin.clone()).unwrap_or_default();
+        let existing_user = existing.map(|a| a.user_id.clone()).unwrap_or_default();
         let acct = crate::doubao::DoubaoAccount {
             id: id.clone(),
             nickname: name,
+            user_id: identity.as_ref().map(|i| i.user_id.clone()).unwrap_or(existing_user),
             logged_in: ok,
             fingerprint: session.fingerprint.clone(),
+            checkin,
             plan: quota.as_ref().map(|q| q.plan.clone()).unwrap_or_default(),
             package_used: quota.as_ref().map(|q| q.package_used).unwrap_or(0.0),
             package_total: quota.as_ref().map(|q| q.package_total).unwrap_or(0.0),
@@ -1683,6 +1694,8 @@ mod admin {
             incentive_total: quota.as_ref().map(|q| q.incentive_total).unwrap_or(0.0),
             incentive_expires_at: quota.as_ref().map(|q| q.incentive_expires_at).unwrap_or(0),
             exhausted: quota.as_ref().map(|q| q.exhausted).unwrap_or(false),
+            available: quota.as_ref().map(|q| q.available).unwrap_or(0.0),
+            expiring_soon: quota.as_ref().map(|q| q.expiring_soon).unwrap_or(0.0),
             last_checked: now,
             created_at: 0,
         };
@@ -1877,70 +1890,206 @@ mod admin {
             }));
         }
 
-        // 豆包签到状态（只读）。返回 map：accountId -> 状态对象或 error。
+        // 豆包签到状态（只读）。默认走轻量 HTTP；browser=true 时用独立浏览器读官方活动页。
         if path == "/admin/doubao/checkin/status" && req.method == "POST" {
-            let ids: Vec<(String, String)> = {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let only = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let use_browser = body.get("browser").and_then(|x| x.as_bool()).unwrap_or(false);
+            let accounts: Vec<(String, String, String, bool)> = {
                 let pool = state.doubao.lock().unwrap();
-                pool.accounts.iter().map(|a| (a.id.clone(), a.nickname.clone())).collect()
+                pool.accounts.iter()
+                    .filter(|a| only.is_empty() || a.id == only)
+                    .map(|a| (a.id.clone(), a.nickname.clone(), a.user_id.clone(), a.logged_in))
+                    .collect()
             };
             let mut rows = serde_json::Map::new();
-            for (id, name) in ids {
-                let v = match crate::doubao_auth::load_session(&id) {
-                    None => serde_json::json!({"error": "会话缺失，请重新登录"}),
-                    Some(s) => match crate::doubao_api::checkin_status(&s) {
-                        Ok(mut st) => { st["nickname"] = serde_json::json!(name); st }
-                        Err(e) => serde_json::json!({"error": e}),
-                    },
+            for (id, name, user_id, logged) in accounts {
+                let v = if !logged {
+                    serde_json::json!({"error": "账号未登录，请重新登录"})
+                } else if use_browser {
+                    match crate::doubao_auth::load_session(&id) {
+                        None => serde_json::json!({"error": "会话缺失，请重新登录"}),
+                        Some(s) => match crate::doubao_checkin::browser_checkin(&s, Some(&user_id), true) {
+                            Ok(o) => {
+                                let outcome = o;
+                                state.doubao.lock().unwrap().update_checkin(&id, &outcome);
+                                serde_json::json!({
+                                    "supported": outcome.status != "unavailable",
+                                    "checkedIn": outcome.status == "already",
+                                    "status": outcome.status,
+                                    "reward": outcome.reward,
+                                    "message": outcome.message,
+                                    "source": "browser",
+                                })
+                            }
+                            Err(e) => {
+                                let outcome = crate::doubao_checkin::outcome_from_error(&e);
+                                state.doubao.lock().unwrap().update_checkin(&id, &outcome);
+                                serde_json::json!({"error": outcome.message, "code": outcome.code, "source": "browser"})
+                            }
+                        },
+                    }
+                } else {
+                    match crate::doubao_auth::load_session(&id) {
+                        None => serde_json::json!({"error": "会话缺失，请重新登录"}),
+                        Some(s) => match crate::doubao_api::checkin_status(&s) {
+                            Ok(mut st) => {
+                                st["source"] = serde_json::json!("http");
+                                st
+                            }
+                            Err(e) => serde_json::json!({"error": e, "source": "http"}),
+                        },
+                    }
                 };
+                let mut v = v;
+                v["nickname"] = serde_json::json!(name);
                 rows.insert(id, v);
             }
             return write_json(stream, 200, &serde_json::json!({"ok": true, "status": rows}));
         }
 
-        // 豆包手动签到：先读状态，已签/无活动不写；未签只尝试一次，不循环重试。
+        // 豆包手动 / 一键签到：每个账号用一次性无界面浏览器让官方页面提交；
+        // 单个账号失败不影响其余账号，结果不明时标记「待核对」并阻止自动重试。
         if path == "/admin/doubao/checkin/claim" && req.method == "POST" {
             let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
-            let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let ids: Vec<(String, String)> = {
+            let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let accounts: Vec<(String, String, String, bool)> = {
                 let pool = state.doubao.lock().unwrap();
-                let all: Vec<_> = pool.accounts.iter().map(|a| (a.id.clone(), a.nickname.clone())).collect();
-                if id.is_empty() { all } else {
-                    all.into_iter().filter(|(i, _)| i == &id).collect()
-                }
+                pool.accounts.iter()
+                    .filter(|a| id.is_empty() || a.id == id)
+                    .map(|a| (a.id.clone(), a.nickname.clone(), a.user_id.clone(), a.logged_in))
+                    .collect()
             };
             let mut results = Vec::new();
-            for (id, nickname) in ids {
-                let Some(session) = crate::doubao_auth::load_session(&id) else {
-                    results.push(serde_json::json!({"id":id,"ok":false,"message":"会话缺失，请重新登录"}));
-                    continue;
-                };
-                let label = format!("豆包·{}", nickname);
-                match crate::doubao_api::checkin_status(&session) {
-                    Ok(st) if st.get("checkedIn").and_then(|v| v.as_bool()) == Some(true) => {
-                        store::log_activity(&label, "签到", true, "今日已签到");
-                        results.push(serde_json::json!({"id":id,"ok":true,"message":"今日已签到"}));
-                    }
-                    Ok(st) if st.get("supported").and_then(|v| v.as_bool()) != Some(true) => {
-                        let why = st.get("reason").and_then(|v| v.as_str()).unwrap_or("无签到活动");
-                        results.push(serde_json::json!({"id":id,"ok":false,"message":why}));
-                    }
-                    Ok(_) => match crate::doubao_api::checkin_claim(&session) {
-                        Ok(r) => {
-                            let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let msg = if ok {
-                                format!("签到成功，+{}", r.get("reward").and_then(|v| v.as_f64()).unwrap_or(0.0))
-                            } else {
-                                r.get("message").and_then(|v| v.as_str()).unwrap_or("签到未完成").to_string()
-                            };
-                            store::log_activity(&label, "签到", ok, &msg);
-                            results.push(serde_json::json!({"id":id,"ok":ok,"message":msg}));
+            let mut claimed = 0usize;
+            let mut already = 0usize;
+            let mut failed = 0usize;
+            for (id, nickname, user_id, logged) in accounts {
+                let outcome = if !logged {
+                    crate::doubao_checkin::CheckinOutcome::error("NOT_LOGGED_IN", "账号未登录，请重新登录")
+                } else {
+                    match crate::doubao_auth::load_session(&id) {
+                        None => crate::doubao_checkin::CheckinOutcome::error("SESSION_MISSING", "会话缺失或无法解密，请重新登录"),
+                        Some(session) => {
+                            match crate::doubao_checkin::browser_checkin(&session, Some(&user_id), false) {
+                                Ok(o) => o,
+                                Err(e) => crate::doubao_checkin::outcome_from_error(&e),
+                            }
                         }
-                        Err(e) => results.push(serde_json::json!({"id":id,"ok":false,"message":e})),
-                    },
-                    Err(e) => results.push(serde_json::json!({"id":id,"ok":false,"message":e})),
+                    }
+                };
+                state.doubao.lock().unwrap().update_checkin(&id, &outcome);
+                match outcome.status.as_str() {
+                    "success" => claimed += 1,
+                    "already" => already += 1,
+                    _ => failed += 1,
                 }
+                let detail = if outcome.reward > 0.0 {
+                    format!("{} +{}", outcome.message, outcome.reward)
+                } else {
+                    outcome.message.clone()
+                };
+                store::log_activity(&format!("豆包·{}", nickname), "签到", outcome.status != "error", &detail);
+                results.push(serde_json::json!({
+                    "id": id, "nickname": nickname, "ok": outcome.status != "error",
+                    "status": outcome.status, "code": outcome.code,
+                    "reward": outcome.reward, "message": detail,
+                    "needsReview": outcome.needs_review,
+                }));
             }
-            return write_json(stream, 200, &serde_json::json!({"ok": true, "results": results}));
+            return write_json(stream, 200, &serde_json::json!({
+                "ok": true, "results": results,
+                "summary": {"claimed": claimed, "already": already, "failed": failed},
+            }));
+        }
+
+        // 账号状态自动检查：距上次检查超过 24 小时才查，避免刷新页面就打上游。
+        if path == "/admin/doubao/check" && req.method == "POST" {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let force = body.get("force").and_then(|x| x.as_bool()).unwrap_or(false);
+            let ids: Vec<String> = {
+                let pool = state.doubao.lock().unwrap();
+                pool.accounts.iter()
+                    .filter(|a| a.logged_in && (force || store::now_ms().saturating_sub(a.last_checked) >= 24 * 3600 * 1000))
+                    .map(|a| a.id.clone())
+                    .collect()
+            };
+            let mut checked = Vec::new();
+            for id in ids {
+                let Some(session) = crate::doubao_auth::load_session(&id) else { continue };
+                let quota = crate::doubao_api::fetch_quota(&session).ok();
+                let identity = crate::doubao_api::fetch_identity(&session).ok();
+                let mut pool = state.doubao.lock().unwrap();
+                if let Some(a) = pool.accounts.iter_mut().find(|a| a.id == id) {
+                    if let Some(q) = quota { a.available = q.available; a.expiring_soon = q.expiring_soon; }
+                    if let Some(i) = identity { a.nickname = i.nickname; a.user_id = i.user_id; }
+                    a.last_checked = store::now_ms();
+                    a.logged_in = true;
+                }
+                pool.save();
+                checked.push(id);
+            }
+            return write_json(stream, 200, &serde_json::json!({"ok": true, "checked": checked}));
+        }
+
+        // 账号备份导出：含明文 Cookie，前端必须明确提示用户妥善保管。
+        if path == "/admin/doubao/backup/export" && req.method == "POST" {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let only = body.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
+            let pool = state.doubao.lock().unwrap();
+            match crate::doubao_backup::export_backup(&pool, only) {
+                Ok(backup) => return write_json(stream, 200, &serde_json::json!({"ok": true, "backup": backup})),
+                Err(e) => return write_json(stream, 400, &json_err(&e)),
+            }
+        }
+
+        // 账号备份导入：逐份验证身份，成功后按用户 ID 合并（不覆盖当前选择）。
+        if path == "/admin/doubao/backup/import" && req.method == "POST" {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let backup = match body.get("backup").cloned() {
+                Some(v) => v,
+                None => match body.get("text").and_then(|x| x.as_str())
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) {
+                    Some(v) => v,
+                    None => return write_json(stream, 400, &json_err("请提供有效的账号备份 JSON")),
+                },
+            };
+            let results = match crate::doubao_backup::verify_backup(&backup) {
+                Ok(v) => v,
+                Err(e) => return write_json(stream, 400, &json_err(&e)),
+            };
+            let mut added = 0usize;
+            let mut updated = 0usize;
+            for entry in results.iter().filter(|r| r.ok) {
+                let session = entry.session.clone().unwrap();
+                if let Err(e) = crate::doubao_auth::save_session(&session.account_id(), &session) {
+                    return write_json(stream, 500, &json_err(&e));
+                }
+                let mut pool = state.doubao.lock().unwrap();
+                let existing = pool.accounts.iter().find(|a| !a.user_id.is_empty() && a.user_id == entry.user_id).cloned();
+                let mut account = match existing.clone() {
+                    Some(a) => a,
+                    None => crate::doubao::DoubaoAccount {
+                        id: session.account_id(), nickname: entry.nickname.clone(), user_id: entry.user_id.clone(),
+                        ..Default::default()
+                    },
+                };
+                account.nickname = if entry.nickname.is_empty() { entry.label.clone() } else { entry.nickname.clone() };
+                account.user_id = entry.user_id.clone();
+                account.logged_in = true;
+                account.fingerprint = session.fingerprint.clone();
+                account.last_checked = store::now_ms();
+                pool.upsert(account);
+                pool.record_success(&session.account_id());
+                if existing.is_some() { updated += 1 } else { added += 1 }
+            }
+            let out: Vec<serde_json::Value> = results.iter().map(|r| serde_json::json!({
+                "index": r.index, "label": r.label, "ok": r.ok, "error": r.error,
+                "userId": r.user_id, "nickname": r.nickname,
+            })).collect();
+            return write_json(stream, 200, &serde_json::json!({
+                "ok": true, "added": added, "updated": updated, "results": out,
+            }));
         }
 
         if path == "/admin/doubao/delete" && req.method == "POST" {

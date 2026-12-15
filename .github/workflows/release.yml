@@ -122,10 +122,9 @@ jobs:
   build-macos:
     name: 构建 macOS Universal 包
     needs: prepare
-    # 该账号分配不到 macOS 运行器：默认跳过，避免每次发布都变成 cancelled。
-    # 有 Mac 机器时可在本机打包后手动上传；或设置仓库变量 ENABLE_MACOS_BUILD=true 让 CI 尝试。
-    if: vars.ENABLE_MACOS_BUILD == 'true'
-    continue-on-error: true
+    # macOS 是正式发布产物：默认在 macos-14 上构建，不再跳过。
+    # 只有确实需要在本机离线打包时才设置仓库变量 DISABLE_MACOS_BUILD=true。
+    if: vars.DISABLE_MACOS_BUILD != 'true'
     runs-on: macos-14
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -160,18 +159,27 @@ jobs:
             "WhaleModelHub.app" \
             "$VERSION" \
             AppIcon.icns
+          codesign --verify --deep --strict "WhaleModelHub.app" || true
+          plutil -lint "WhaleModelHub.app/Contents/Info.plist"
           mkdir -p dmg-stage
           cp -R "WhaleModelHub.app" dmg-stage/
           ln -s /Applications dmg-stage/Applications
           hdiutil create -volname "Whale Model Hub" \
             -srcfolder dmg-stage -ov -format UDZO \
             "WhaleModelHub-${VERSION}-macos-universal.dmg"
+          hdiutil verify "WhaleModelHub-${VERSION}-macos-universal.dmg" >/dev/null
           ditto -c -k --sequesterRsrc --keepParent \
             "WhaleModelHub.app" \
             "WhaleModelHub-${VERSION}-macos-universal.app.zip"
+          pkgbuild --component "WhaleModelHub.app" \
+            --install-location /Applications \
+            --identifier com.whale.modelhub \
+            --version "$VERSION" \
+            "WhaleModelHub-${VERSION}-macos-universal.pkg"
           mkdir -p out/mac
           cp "WhaleModelHub-${VERSION}-macos-universal.dmg" out/mac/
           cp "WhaleModelHub-${VERSION}-macos-universal.app.zip" out/mac/
+          cp "WhaleModelHub-${VERSION}-macos-universal.pkg" out/mac/
           ls -lh out/mac/
       - uses: actions/upload-artifact@v4
         with:
@@ -218,9 +226,9 @@ jobs:
   release:
     name: 发布 GitHub Release
     needs: [prepare, build-windows, build-macos, build-linux]
-    # macOS / Linux 构建失败或运行器不可用时，只要 Windows 或 Linux 有产物就照常发布，
-    # 避免一个平台阻塞整个 Release（v1.0.0 曾因此一个附件都没上传）。
-    if: always() && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success')
+    # 任一平台有产物就发布，避免 macOS runner 分配不到时把整个 Release 卡死（v1.0.0 曾因此一个附件都没有）。
+    # macOS 构建成功时三个平台全量上传；失败/跳过时退化为 win/linux，本机补传 macOS 包即可。
+    if: always() && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -241,4 +249,5 @@ jobs:
             dist/whale-model-hub-setup-*.exe
             dist/*.dmg
             dist/*.app.zip
+            dist/*.pkg
             dist/*.tar.gz

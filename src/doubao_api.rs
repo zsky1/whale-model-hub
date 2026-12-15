@@ -128,6 +128,10 @@ pub struct QuotaSnapshot {
     pub incentive_used: f64,
     pub incentive_total: f64,
     pub incentive_expires_at: u64,
+    /// 可直接消费的积分池：套餐积分(type=4) + 活动赠送(type=3) 的剩余量之和
+    pub available: f64,
+    /// 未来 7 天内到期的活动积分
+    pub expiring_soon: f64,
     /// 最近一次读取失败原因（有额度数据时只作提示，不当作失败）
     pub error: Option<String>,
 }
@@ -154,7 +158,12 @@ fn parse_quota(v: &serde_json::Value) -> QuotaSnapshot {
         .to_string();
 
     let mut flags: Vec<bool> = Vec::new();
-    for section in ["window_limit_section", "incentive_quota_section"] {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    // 与官方页面一致：企业版窗口位于 enterprise_window_limit_section，漏读会把企业账号显示成 0 积分
+    for section in ["window_limit_section", "enterprise_window_limit_section", "incentive_quota_section"] {
         let Some(sec) = v.get(section) else { continue };
         if let Some(b) = sec.get("usage_exhausted").and_then(|x| x.as_bool()) {
             flags.push(b);
@@ -199,6 +208,18 @@ fn parse_quota(v: &serde_json::Value) -> QuotaSnapshot {
                         }
                     }
                     _ => {}
+                }
+                // 只有带真实金额 type=3/4 的窗口才是可消费积分池；
+                // type=1/2 是滚动窗口，表示的是同一批积分的使用节奏，不能重复相加。
+                if matches!(wt, 3 | 4) && total_amount > 0.0 {
+                    snap.available += (total_amount - used_amount).max(0.0);
+                    if wt == 3 && section == "incentive_quota_section" {
+                        let end = w.get("end_time").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let end_ms = if end > 0 && end < 1_000_000_000_000 { end * 1000 } else { end };
+                        if end_ms > now_ms && end_ms <= now_ms + 7 * 24 * 3600 * 1000 {
+                            snap.expiring_soon += (total_amount - used_amount).max(0.0);
+                        }
+                    }
                 }
             }
         }
@@ -269,6 +290,10 @@ pub fn fetch_quota(session: &Session) -> Result<QuotaSnapshot, String> {
     if snap.package_total <= 0.0 && snap.incentive_total <= 0.0 {
         return Err(snap.error.take().unwrap_or_else(|| "额度接口未返回可用数据".into()));
     }
+    if snap.available <= 0.0 {
+        snap.available = (snap.package_total - snap.package_used).max(0.0)
+            + (snap.incentive_total - snap.incentive_used).max(0.0);
+    }
     Ok(snap)
 }
 
@@ -319,6 +344,99 @@ fn fetch_overview(session: &Session) -> Result<QuotaSnapshot, String> {
 
 // ---------------- 签到 ----------------
 
+/// 活动页返回的每日签到任务。
+#[derive(Debug, Clone, Default)]
+pub struct DailyTask {
+    /// 提交签到时使用的 scene（必须来自上游，不能自己编）
+    pub scene: String,
+    pub checked_in_today: bool,
+    pub reward: f64,
+    /// 已签到但奖励发放失败：不能重试，需要去官方页面核对
+    pub reward_failed: bool,
+}
+
+/// 领取响应；只有上游明确确认 checked_in 才算成功。
+#[derive(Debug, Clone, Default)]
+pub struct ClaimResult {
+    pub success: bool,
+    pub reward: f64,
+    pub reward_status: i64,
+    pub idempotent: bool,
+}
+
+fn business_code(v: &serde_json::Value) -> i64 {
+    v.get("code")
+        .or_else(|| v.get("error_code"))
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0)
+}
+
+/// 校验业务码；710022004=风控，710012001=会话失效，其余按错误处理。
+pub fn assert_business(v: &serde_json::Value, phase: &str) -> Result<(), String> {
+    let code = business_code(v);
+    if code == 710012001 {
+        return Err("会话已失效，请重新登录".into());
+    }
+    if code == 710022004 {
+        return Err("豆包要求人机验证，请在官方页面完成后重试".into());
+    }
+    if ![0, 200].contains(&code) {
+        let msg = v.get("message").or_else(|| v.get("msg")).and_then(|x| x.as_str()).unwrap_or("unknown");
+        return Err(format!("{phase}失败（上游错误码 {code}：{msg}）"));
+    }
+    Ok(())
+}
+
+/// 解析 v3/detail 的签到活动状态。没有任务返回 Ok(None)，响应结构异常返回 Err。
+/// 兼容两种上游形态：新版 `data.tasks[].daily_checkin.*` 与旧版 task 平铺字段。
+pub fn parse_daily_task(v: &serde_json::Value) -> Result<Option<DailyTask>, String> {
+    let data = v.get("data").ok_or("签到活动响应缺少 data")?;
+    let group = data.get("campaign_group_code")
+        .or_else(|| data.get("campaign_code"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if group != CAMPAIGN_GROUP {
+        return Err(format!("签到活动组不匹配（{}）", if group.is_empty() { "缺少活动组" } else { group }));
+    }
+    let tasks = data.get("tasks").or_else(|| data.get("campaigns")).or_else(|| data.get("milestones"))
+        .and_then(|x| x.as_array())
+        .ok_or("签到活动响应缺少任务列表")?;
+    let Some(task) = tasks.iter().find(|t| {
+        let code = t.get("campaign_code").or_else(|| t.get("campaign_item_code")).and_then(|x| x.as_str()).unwrap_or("");
+        let kind = t.get("task_kind").and_then(|x| x.as_str()).unwrap_or("");
+        code == "daily_signin" || kind == "daily_signin"
+    }) else {
+        return Ok(None);
+    };
+    let scene = task.get("campaign_group_code").and_then(|x| x.as_str()).unwrap_or(group);
+    if scene != group {
+        return Err("签到任务的活动组与请求不一致".into());
+    }
+    let daily = task.get("daily_checkin").unwrap_or(task);
+    let checked = daily.get("checked_in_today").and_then(|x| x.as_bool())
+        .ok_or("签到活动未返回今日签到状态")?;
+    let reward = daily.get("reward").map(|r| num(r)).unwrap_or_else(|| num(daily.get("reward_amount").unwrap_or(&serde_json::Value::Null)));
+    let status = daily.get("reward_status").and_then(|x| x.as_i64()).unwrap_or(0);
+    Ok(Some(DailyTask { scene: scene.to_string(), checked_in_today: checked, reward, reward_failed: status == 4 }))
+}
+
+/// 解析领取响应；`checked_in != true` 或 idempotent 不是布尔值都视为未确认。
+pub fn parse_claim_result(v: &serde_json::Value) -> Result<ClaimResult, String> {
+    let data = v.get("data").ok_or("签到响应缺少 data")?;
+    let checked = data.get("checked_in").and_then(|x| x.as_bool()).unwrap_or(false);
+    let idempotent = data.get("idempotent").and_then(|x| x.as_bool()).ok_or("签到响应未确认幂等状态")?;
+    let reward_status = data.get("reward_status").and_then(|x| x.as_i64()).unwrap_or(0);
+    if reward_status == 4 {
+        return Err("已记录签到，但签到奖励发放失败，请在官方页面查看".into());
+    }
+    Ok(ClaimResult {
+        success: checked && reward_status == 3,
+        reward: num(data.get("reward_amount").unwrap_or(&serde_json::Value::Null)),
+        reward_status,
+        idempotent,
+    })
+}
+
 /// 签到状态（只读，绝不触发领取）。
 pub fn checkin_status(session: &Session) -> Result<serde_json::Value, String> {
     if !session.has_session() {
@@ -330,47 +448,23 @@ pub fn checkin_status(session: &Session) -> Result<serde_json::Value, String> {
         .send_string(&serde_json::json!({"campaign_group_code": CAMPAIGN_GROUP}).to_string())
         .map_err(|e| format!("签到状态请求失败: {}", e))?;
     let v: serde_json::Value = resp.into_json().map_err(|e| format!("签到状态解析失败: {}", e))?;
-    if v.get("code").and_then(|x| x.as_i64()).map(|c| c != 0).unwrap_or(false) {
-        let msg = v.get("message").or_else(|| v.get("msg")).and_then(|x| x.as_str()).unwrap_or("unknown");
-        return Err(format!("签到状态接口返回错误: {}", msg));
+    assert_business(&v, "签到状态查询")?;
+    match parse_daily_task(&v)? {
+        None => Ok(serde_json::json!({"supported": false, "reason": "该账号没有每日签到活动（工作版/企业版无此玩法）"})),
+        Some(task) => Ok(serde_json::json!({
+            "supported": true,
+            "checkedIn": task.checked_in_today,
+            "reward": task.reward,
+            "rewardFailed": task.reward_failed,
+            "scene": task.scene,
+            "campaignCode": CAMPAIGN_GROUP,
+        })),
     }
-    Ok(parse_checkin(&v))
 }
 
-/// 从 v3/detail 的活动列表里找 `daily_signin`（也兼容 tasks/campaigns/milestones）。
-fn parse_checkin(v: &serde_json::Value) -> serde_json::Value {
-    let mut found: Option<&serde_json::Value> = None;
-    for key in ["tasks", "campaigns", "milestones"] {
-        if let Some(arr) = v.pointer(&format!("/data/{}", key)).and_then(|x| x.as_array()) {
-            for item in arr {
-                let code = item.get("campaign_code").or_else(|| item.get("campaign_item_code"))
-                    .and_then(|x| x.as_str()).unwrap_or("");
-                let kind = item.get("task_kind").and_then(|x| x.as_str()).unwrap_or("");
-                if code.contains("daily_signin") || kind.contains("checkin") {
-                    found = Some(item);
-                    break;
-                }
-            }
-            if found.is_some() { break; }
-        }
-    }
-    let Some(item) = found else {
-        return serde_json::json!({"supported": false, "reason": "该账号没有每日签到活动（工作版/企业版无此玩法）"});
-    };
-    serde_json::json!({
-        "supported": true,
-        "checkedIn": item.get("checked_in_today").and_then(|x| x.as_bool()).unwrap_or(false),
-        "continuousDays": item.get("continuous_days").and_then(|x| x.as_u64()).unwrap_or(0),
-        "reward": num(item.get("reward_amount").unwrap_or(&serde_json::Value::Null)),
-        "campaignCode": item.get("campaign_code").and_then(|x| x.as_str()).unwrap_or(CAMPAIGN_GROUP),
-    })
-}
-
-/// 领取每日签到。
-///
-/// ⚠️ 这个接口需要活动页 SDK 现场生成的 `a_bogus` / `msToken` 签名；纯 HTTP 直接发
-/// 大概率得到 `710010702`，并有实测指出失败会吃掉当天额度。因此调用方必须先读状态，
-/// 只在未签时尝试一次，绝不循环重试。返回 `needBrowser=true` 时应改在真实页面点按钮。
+/// 纯 HTTP 签到兜底：仅在用户显式点击、且已确认未签到时尝试一次。
+/// 官方活动页的 SDK 签名缺失时上游会返回 710010702，调用方应提示改用浏览器签到，
+/// 绝不循环重试（实测失败可能吃掉当天领取机会）。
 pub fn checkin_claim(session: &Session) -> Result<serde_json::Value, String> {
     if !session.has_session() {
         return Err("缺少 sessionid，请重新登录".into());
@@ -381,42 +475,72 @@ pub fn checkin_claim(session: &Session) -> Result<serde_json::Value, String> {
         .send_string(&serde_json::json!({"scene": CAMPAIGN_GROUP}).to_string())
         .map_err(|e| format!("签到请求失败: {}", e))?;
     let v: serde_json::Value = resp.into_json().map_err(|e| format!("签到响应解析失败: {}", e))?;
-    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+    let code = business_code(&v);
     if code == 710010702 {
         return Ok(serde_json::json!({
-            "ok": false,
-            "needBrowser": true,
-            "message": "签到需要活动页签名，请在弹出的豆包活动页点「立即签到」",
+            "ok": false, "needBrowser": true,
+            "message": "签到需要活动页签名，请使用「立即签到」由官方页面提交",
         }));
     }
-    if code != 0 {
-        let msg = v.get("message").or_else(|| v.get("msg")).and_then(|x| x.as_str()).unwrap_or("unknown");
-        return Err(format!("签到接口返回错误 {}: {}", code, msg));
-    }
-    let checked = v.pointer("/data/checked_in").and_then(|x| x.as_bool()).unwrap_or(false);
+    assert_business(&v, "签到")?;
+    let claimed = parse_claim_result(&v)?;
     Ok(serde_json::json!({
-        "ok": checked,
-        "needBrowser": !checked,
-        "continuousDays": v.pointer("/data/continuous_days").and_then(|x| x.as_u64()).unwrap_or(0),
-        "reward": num(v.pointer("/data/reward_amount").unwrap_or(&serde_json::Value::Null)),
-        "idempotent": v.pointer("/data/idempotent").and_then(|x| x.as_bool()).unwrap_or(false),
+        "ok": claimed.success,
+        "needBrowser": !claimed.success,
+        "reward": claimed.reward,
+        "idempotent": claimed.idempotent,
     }))
+}
+
+/// 账号稳定身份。导入备份时要靠它按用户 ID 合并，而不是相信备份里的昵称。
+#[derive(Debug, Clone, Default)]
+pub struct IdentitySnapshot {
+    pub user_id: String,
+    pub nickname: String,
+}
+
+fn pick_str(v: &serde_json::Value, paths: &[&str]) -> String {
+    for p in paths {
+        if let Some(s) = v.pointer(p).and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 读取上游确认的账号身份。user_id 不存在时返回 Err（游客态不会通过）。
+pub fn fetch_identity(session: &Session) -> Result<IdentitySnapshot, String> {
+    if !session.has_session() {
+        return Err("缺少 sessionid，请重新登录".into());
+    }
+    let url = build_url(ACCOUNT_PATH, session);
+    let resp = apply_headers(ureq::get(&url), session, false)
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+        .map_err(|e| format!("账号身份请求失败: {}", e))?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| format!("账号身份解析失败: {}", e))?;
+    assert_business(&v, "账号身份查询")?;
+    let user_id = pick_str(&v, &[
+        "/data/user_id_str", "/data/user_id", "/data/uid",
+        "/data/user_info/user_id_str", "/data/user_info/user_id", "/data/user_info/uid",
+    ]);
+    if user_id.is_empty() || user_id.len() > 200 || user_id.chars().any(|c| c.is_control()) {
+        return Err("豆包未确认该会话的稳定用户身份，请重新登录".into());
+    }
+    Ok(IdentitySnapshot {
+        user_id,
+        nickname: pick_str(&v, &[
+            "/data/name", "/data/nickname", "/data/screen_name",
+            "/data/user_info/name", "/data/user_info/nickname", "/data/user_info/screen_name",
+        ]),
+    })
 }
 
 /// 读取账号昵称，仅用于管理页显示。失败不影响额度与对话。
 pub fn fetch_account_name(session: &Session) -> Option<String> {
-    let url = build_url(ACCOUNT_PATH, session);
-    let req = apply_headers(ureq::get(&url), session, false);
-    let resp = req.timeout(std::time::Duration::from_secs(10)).call().ok()?;
-    let v: serde_json::Value = resp.into_json().ok()?;
-    for path in ["/data/user_info/screen_name", "/data/screen_name", "/data/user_info/name", "/data/name"] {
-        if let Some(s) = v.pointer(path).and_then(|x| x.as_str()) {
-            if !s.is_empty() {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
+    fetch_identity(session).ok().map(|i| i.nickname).filter(|s| !s.is_empty())
 }
 
 // ---------------- 模型目录 ----------------

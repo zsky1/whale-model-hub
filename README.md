@@ -15,12 +15,12 @@
 
 | 平台 | 一键下载 | 说明 |
 |---|---|---|
-| **Windows** | [下载安装器 .exe](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-setup-1.3.0.exe) | 双击安装到 `%LOCALAPPDATA%\WhaleModelHub`，免管理员权限，带桌面/开始菜单快捷方式 |
-| **Linux** | [下载 .tar.gz](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-1.3.0-linux-x86_64.tar.gz) | 解压即用，后台服务运行（无托盘） |
-| **macOS** | 暂未提供安装包 | 代码已支持 macOS（含托盘、AES 凭据加密）；本机有 Mac 时按[构建](#构建)自行打包，产物可直接上传到 Release |
+| **Windows** | [下载安装器 .exe](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-setup-1.4.0.exe) | 双击安装到 `%LOCALAPPDATA%\WhaleModelHub`，免管理员权限，带桌面/开始菜单快捷方式 |
+| **Linux** | [下载 .tar.gz](https://github.com/zsky1/whale-model-hub/releases/latest/download/whale-model-hub-1.4.0-linux-x86_64.tar.gz) | 解压即用，后台服务运行（无托盘） |
+| **macOS** | [下载 .dmg](https://github.com/zsky1/whale-model-hub/releases/latest/download/WhaleModelHub-1.4.0-macos-universal.dmg) · [下载 .pkg](https://github.com/zsky1/whale-model-hub/releases/latest/download/WhaleModelHub-1.4.0-macos-universal.pkg) | Apple Silicon / Intel 通用包；`.dmg` 拖入 Applications，`.pkg` 双击安装 |
 
-> 上表链接固定指向 **v1.3.0** 的文件名。有新版本时文件名中的版本号会变化，请以 [最新版本页面](https://github.com/zsky1/whale-model-hub/releases/latest) 里的实际附件名为准。
-> macOS 安装包会等有 Mac 机器时手动打包补传，不影响 Windows / Linux 使用。
+> 上表链接固定指向 **v1.4.0** 的文件名。有新版本时文件名中的版本号会变化，请以 [最新版本页面](https://github.com/zsky1/whale-model-hub/releases/latest) 里的实际附件名为准。
+> 每个 Release 同时提供 `.dmg`（拖拽安装）、`.pkg`（安装器）和 `.app.zip`（应用内自动更新）；manifest 中 macOS 更新源指向 `.app.zip`。
 
 **装好之后不用再来这里下载**：管理页右上角有「检查更新」，发现新版本可直接在应用内下载安装并自动重启（见[自动更新](#自动更新)）。
 
@@ -28,6 +28,7 @@
 
 - **最新版本页面**：https://github.com/zsky1/whale-model-hub/releases/latest
 - **全部版本列表**：https://github.com/zsky1/whale-model-hub/releases
+- **v1.4.0 版本页**（豆包账号管理 + 浏览器签到 + macOS 安装包）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.4.0
 - **v1.3.0 版本页**（分域菜单 + Provider 前缀 + 豆包额度/签到）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.3.0
 - **v1.2.1 版本页**（更新源可配置 + 实机验证）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.2.1
 - **v1.2.0 版本页**（应用内自动更新）：https://github.com/zsky1/whale-model-hub/releases/tag/v1.2.0
@@ -226,7 +227,7 @@ Whale Model Hub 把这些差异全部收拢：
 
 > 更新检查走 GitHub 公共 API，网络不通时只会在页面提示失败，不影响网关正常转发。
 > 内网或镜像环境可用环境变量 `WHALE_UPDATE_API` 指向自建代理（默认 `https://api.github.com`）。
-> macOS 安装包目前仍需在 Mac 上打包上传，因此该平台的自动更新要等 Release 里存在对应产物才会生效。
+> macOS 包已纳入发布工作流（在 macOS 运行器上构建），Release 会同时上传 `.dmg`、`.pkg` 和 `.app.zip`，自动更新取 `.app.zip`。
 
 ---
 
@@ -290,15 +291,24 @@ makensis /DAPP_VERSION=<版本号> scripts\installer.nsi
 cargo build --release
 ```
 
-- **macOS**：Universal `.app` / `.dmg` 由统一发布工作流自动构建并上传到 GitHub Release，无需本地有 Mac。
+- **macOS**：在 Mac 本机一键构建 Universal `.app` / `.dmg` / `.pkg` / `.app.zip`：
+
+```bash
+bash scripts/build_macos_release.sh
+```
+
+  产物在 `out/mac/`，版本号取自 `Cargo.toml`。没有安装 x86_64 目标时自动降级为本机架构单包，
+  不会把 arm64 包误标成 Universal。发布工作流同样在 macOS 运行器上构建这三件套，无需手工改文件名。
+  若要正式分发（去掉 Gatekeeper 提示），设置 `MACOS_SIGN_IDENTITY` / `MACOS_INSTALLER_IDENTITY`
+  为 Apple Developer ID 证书名并重新运行脚本；未签名时首次打开需右键「打开」一次。
   `.app` 的数据目录在 `~/Library/Application Support/WhaleModelHub/data`（包内可能只读），
-  也可用 `WHALE_DATA_DIR` 指定。首次打开如被 Gatekeeper 拦住，右键「打开」一次即可。
+  也可用 `WHALE_DATA_DIR` 指定。
 - **Linux**：无托盘，作为后台服务运行；Release 里提供 `whale-model-hub-<版本>-linux-x86_64.tar.gz`，
   解压后 `./start.sh` 前台运行，或用 systemd / `nohup` 常驻：
 
 ```bash
-tar -xzf whale-model-hub-1.3.0-linux-x86_64.tar.gz
-cd whale-model-hub-1.3.0-linux-x86_64
+tar -xzf whale-model-hub-1.4.0-linux-x86_64.tar.gz
+cd whale-model-hub-1.4.0-linux-x86_64
 ./start.sh            # 前台；默认管理页 http://127.0.0.1:18901/
 ```
 
@@ -352,7 +362,7 @@ python scripts/version.py notes 1.0.0   # 输出该版本在 CHANGELOG 中的说
 
 5. **自动发布**：推送 tag 会触发 `.github/workflows/release.yml`，它会：
    - 校验 tag 版本与 `Cargo.toml` **完全一致**（不一致直接失败，防止版本错乱）；
-   - 并行构建 Windows 安装包（NSIS）与 macOS Universal 包（`.dmg` + `.app.zip`）；
+   - 并行构建 Windows 安装包（NSIS）与 macOS Universal 包（`.dmg` + `.pkg` + `.app.zip`）；
    - 在 [GitHub Releases](https://github.com/zsky1/whale-model-hub/releases) 创建对应版本的 Release，正文自动取自 `CHANGELOG.md`，并上传所有安装包。
 
 也可以不带 tag 直接在 **Actions** 页面手动触发 `Release` 工作流（可指定版本号），适合临时构建测试。
@@ -363,7 +373,8 @@ python scripts/version.py notes 1.0.0   # 输出该版本在 CHANGELOG 中的说
 
 - `whale-model-hub-setup-<版本>.exe` — Windows 安装器
 - `WhaleModelHub-<版本>-macos-universal.dmg` — macOS 拖拽安装
-- `WhaleModelHub-<版本>-macos-universal.app.zip` — macOS 应用包
+- `WhaleModelHub-<版本>-macos-universal.pkg` — macOS 双击安装器
+- `WhaleModelHub-<版本>-macos-universal.app.zip` — macOS 应用包（自动更新用）
 - 该版本的完整变更说明（来自 CHANGELOG）
 
 > 数据目录已锚定 exe 同级 `data/`，升级安装不会丢失账号数据。

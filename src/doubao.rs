@@ -44,17 +44,43 @@ pub struct DoubaoFingerprint {
     pub query: HashMap<String, String>,
 }
 
+/// 签到快照。按北京时间记日，"待核对" 的账号自动签到会跳过，避免重复提交。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DoubaoCheckin {
+    pub date: String,
+    /// success / already / unavailable / pending / error
+    pub status: String,
+    pub reward: f64,
+    pub attempts: u32,
+    pub checked_at: u64,
+    pub code: String,
+    pub message: String,
+    pub needs_review: bool,
+}
+
+/// 北京时间当天日期（YYYY-MM-DD）。签到自动任务、重试上限都按这个日期计算。
+pub fn beijing_today() -> String {
+    let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+    chrono::Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string()
+}
+
 /// 豆包账号。凭据本体不在这里，落盘时单独密封。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoubaoAccount {
     pub id: String,
     #[serde(default)]
     pub nickname: String,
+    /// 上游确认过的稳定用户 ID；导入备份按它合并，签到按它核对浏览器身份
+    #[serde(default)]
+    pub user_id: String,
     #[serde(default)]
     pub logged_in: bool,
     #[serde(default)]
     pub fingerprint: DoubaoFingerprint,
+    #[serde(default)]
+    pub checkin: DoubaoCheckin,
     /// 套餐名，如「标准套餐」
     #[serde(default)]
     pub plan: String,
@@ -75,6 +101,12 @@ pub struct DoubaoAccount {
     /// 上游回报所有额度窗口均已耗尽
     #[serde(default)]
     pub exhausted: bool,
+    /// 套餐 + 活动赠送的可用积分
+    #[serde(default)]
+    pub available: f64,
+    /// 7 天内将过期的活动积分
+    #[serde(default)]
+    pub expiring_soon: f64,
     #[serde(default)]
     pub last_checked: u64,
     #[serde(default)]
@@ -154,6 +186,7 @@ impl DoubaoPool {
                 serde_json::json!({
                     "id": a.id,
                     "nickname": a.nickname,
+                    "userId": a.user_id,
                     "provider": PROVIDER,
                     "loggedIn": a.logged_in,
                     "usable": a.logged_in && !cooling && !a.exhausted,
@@ -164,10 +197,22 @@ impl DoubaoPool {
                     "incentiveUsed": a.incentive_used,
                     "incentiveTotal": a.incentive_total,
                     "incentiveExpiresAt": a.incentive_expires_at,
+                    "available": a.available,
+                    "expiringSoon": a.expiring_soon,
                     "exhausted": a.exhausted,
                     "cooldownUntil": if cooling { Some(cooldown) } else { None },
                     "lastError": st.and_then(|s| s.last_error.clone()),
                     "lastChecked": a.last_checked,
+                    "checkin": {
+                        "date": &a.checkin.date,
+                        "status": &a.checkin.status,
+                        "reward": a.checkin.reward,
+                        "attempts": a.checkin.attempts,
+                        "checkedAt": a.checkin.checked_at,
+                        "code": &a.checkin.code,
+                        "message": &a.checkin.message,
+                        "needsReview": a.checkin.needs_review,
+                    },
                     "inPool": self.pool_members.is_empty() || self.pool_members.contains(&a.id),
                     "createdAt": a.created_at,
                 })
@@ -226,9 +271,28 @@ impl DoubaoPool {
             a.incentive_total = q.incentive_total;
             a.incentive_expires_at = q.incentive_expires_at;
             a.exhausted = q.exhausted;
+            a.available = q.available;
+            a.expiring_soon = q.expiring_soon;
             a.logged_in = true;
             a.last_checked = now_ms();
         }
+        self.save();
+    }
+
+    /// 写入签到结果。跨天自动重置尝试次数；"待核对" 会一直保留到用户手动检查。
+    pub fn update_checkin(&mut self, id: &str, outcome: &crate::doubao_checkin::CheckinOutcome) {
+        let Some(a) = self.accounts.iter_mut().find(|a| a.id == id) else { return };
+        let today = beijing_today();
+        let same_day = a.checkin.date == today;
+        let mut next = outcome.to_record(today.as_str());
+        if same_day {
+            next.attempts = a.checkin.attempts.saturating_add(if outcome.counts_as_attempt() { 1 } else { 0 });
+            // "今日已签" 与成功领取都保留首次奖励值，避免二次签到把奖励显示成 0
+            if (outcome.status == "already" || outcome.status == "success") && a.checkin.reward > 0.0 && next.reward <= 0.0 {
+                next.reward = a.checkin.reward;
+            }
+        }
+        a.checkin = next;
         self.save();
     }
 
