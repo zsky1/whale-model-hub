@@ -45,6 +45,10 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# 在 exFAT/FAT 等外置盘上，cp 会为目录自动生成 ._ AppleDouble 元数据，
+# 混进 .app 会让 zip/dmg 分发出垃圾文件。统一清理。
+find "$OUT" -name '._*' -delete 2>/dev/null || true
+
 if [ -n "$ICON_SRC" ] && [ -f "$ICON_SRC" ]; then
   cp "$ICON_SRC" "$OUT/Contents/Resources/AppIcon.icns"
 else
@@ -71,10 +75,16 @@ PY
   iconutil -c icns "$ICONSET" -o "$OUT/Contents/Resources/AppIcon.icns"
 fi
 
+# 图标等文件复制可能再次产生 ._，codesign 前最后清一遍，保证分发包干净。
+find "$OUT" -name '._*' -delete 2>/dev/null || true
+
 # 临时签名（ad-hoc）：避免部分 macOS 版本把目录复制出来的应用标记为已损坏。
 # 正式分发仍需 Apple Developer ID 签名与公证，见 README。
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$OUT" >/dev/null 2>&1 || true
 fi
+
+# codesign 在外置盘上也可能生成 ._，签名后再清一次作为最终保证。
+find "$OUT" -name '._*' -delete 2>/dev/null || true
 
 echo "已打包: $OUT (版本 $VERSION)"
